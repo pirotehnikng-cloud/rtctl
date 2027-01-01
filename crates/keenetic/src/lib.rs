@@ -1,3 +1,5 @@
+pub mod rci;
+
 use std::net::Ipv4Addr;
 
 use rtctl_amnezia::AmneziaConfig;

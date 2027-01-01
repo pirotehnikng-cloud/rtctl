@@ -13,7 +13,7 @@
         <div class="logo-badge">rt</div>
         <div>
           <div class="brand-name">rtctl</div>
-          <div class="brand-sub">v0.2.2 · Keenetic</div>
+          <div class="brand-sub">v0.3.0 · Keenetic</div>
         </div>
       </div>
 
@@ -21,11 +21,11 @@
         <button class="nav-item active" data-tab="overview">Обзор и советы</button>
         <button class="nav-item" data-tab="catalog">База маршрутов</button>
         <button class="nav-item" data-tab="amnezia">AmneziaWG</button>
-        <button class="nav-item" data-tab="backups">Бэкапы и откат</button>
+        <button class="nav-item" data-tab="backups">Подключение и бэкапы</button>
       </nav>
 
       <div class="sidebar-footer">
-        <label class="field-label" for="model-select">Модель роутера</label>
+        <label class="field-label" for="model-select">Модель (демо / авто)</label>
         <select id="model-select">
           <option value="Keenetic Start (KN-1111)">Keenetic Start (Low)</option>
           <option value="Keenetic Speedster (KN-3010)">Keenetic Speedster (Mid)</option>
@@ -40,21 +40,29 @@
         <header class="page-header">
           <div>
             <h1>Обзор и рекомендации</h1>
-            <p class="muted">Оценка запаса прочности роутера, нагрузка и быстрые оптимизации</p>
+            <p class="muted">Состояние роутера, нагрузка, реальные маршруты и быстрые советы</p>
           </div>
-          <button id="btn-optimize-selected" class="btn btn-primary">Схлопнуть выбранные маршруты</button>
+          <div class="row-gap">
+            <button id="btn-refresh-live" class="btn hidden">Обновить с роутера</button>
+            <button id="btn-optimize-selected" class="btn btn-primary">Схлопнуть выбранные маршруты</button>
+          </div>
         </header>
 
-        <div class="grid-3">
+        <div class="grid-4">
           <div class="card">
-            <div class="card-label">Класс устройства</div>
+            <div class="card-label">Модель / Класс</div>
             <div id="stat-tier" class="stat-value">Low</div>
             <div id="stat-model" class="muted small">Keenetic Start (KN-1111)</div>
           </div>
           <div class="card">
-            <div class="card-label">Выбранные маршруты</div>
+            <div class="card-label">Маршруты (факт / план)</div>
             <div id="stat-routes" class="stat-value">0</div>
             <div id="stat-budget" class="muted small">Бюджет модели: 300</div>
+          </div>
+          <div class="card">
+            <div class="card-label">CPU / RAM роутера</div>
+            <div id="stat-hw" class="stat-value muted">—</div>
+            <div id="stat-hw-sub" class="muted small">Подключите роутер во вкладке ниже</div>
           </div>
           <div class="card">
             <div class="card-label">Оценка нагрузки</div>
@@ -64,8 +72,26 @@
         </div>
 
         <div class="card mt-16">
-          <div class="card-title">Рекомендация для этой модели</div>
+          <div class="card-title">Рекомендации и диагностика</div>
           <p id="model-recommendation" class="body-text">Загрузка профиля...</p>
+          <ul id="diagnostics-list" class="diag-list"></ul>
+        </div>
+
+        <div id="live-routes-card" class="card mt-16 hidden">
+          <div class="card-title">Активные маршруты на роутере (первые 100)</div>
+          <div class="table-wrap">
+            <table class="routes-table">
+              <thead>
+                <tr>
+                  <th>Подсеть / IP</th>
+                  <th>Шлюз</th>
+                  <th>Интерфейс</th>
+                  <th>Метрика</th>
+                </tr>
+              </thead>
+              <tbody id="live-routes-body"></tbody>
+            </table>
+          </div>
         </div>
 
         <div id="optimize-result" class="card mt-16 hidden">
@@ -115,18 +141,40 @@
       <section id="tab-backups" class="tab">
         <header class="page-header">
           <div>
-            <h1>Бэкапы и откат</h1>
-            <p class="muted">Автоматические снимки running-config перед любыми изменениями на роутере</p>
+            <h1>Подключение к Keenetic и бэкапы</h1>
+            <p class="muted">Живое подключение через RCI HTTP API (/auth) и снятие running-config</p>
           </div>
         </header>
+
         <div class="card">
-          <div class="card-title">Подключение к роутеру</div>
-          <p class="muted">В следующей версии сюда будет подключён прямой RCI HTTP API Keenetic для снятия реальных бэкапов и применения настроек в 1 клик с автооткатом.</p>
-          <div class="row-gap mt-12">
-            <input type="text" placeholder="192.168.1.1" value="192.168.1.1" disabled />
-            <input type="text" placeholder="admin" value="admin" disabled />
-            <button class="btn" disabled>Подключиться (скоро)</button>
+          <div class="card-title">Авторизация на роутере</div>
+          <div class="grid-3">
+            <div>
+              <label class="field-label" for="rci-host">Адрес роутера</label>
+              <input id="rci-host" type="text" value="192.168.1.1" placeholder="192.168.1.1" />
+            </div>
+            <div>
+              <label class="field-label" for="rci-login">Логин</label>
+              <input id="rci-login" type="text" value="admin" placeholder="admin" />
+            </div>
+            <div>
+              <label class="field-label" for="rci-password">Пароль</label>
+              <input id="rci-password" type="password" placeholder="Пароль от веб-интерфейса" />
+            </div>
           </div>
+          <div class="row-gap mt-12">
+            <button id="btn-connect" class="btn btn-primary">Подключиться к Keenetic</button>
+            <button id="btn-disconnect" class="btn hidden">Отключиться</button>
+            <button id="btn-backup-now" class="btn hidden">Снять бэкап сейчас</button>
+            <span id="connect-status" class="muted small"></span>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-title">Снятые бэкапы (running-config)</div>
+          <div id="backups-empty" class="muted small">Пока нет бэкапов. Подключитесь к роутеру и нажмите «Снять бэкап сейчас».</div>
+          <div id="backups-list" class="stack mt-12"></div>
+          <pre id="backup-preview" class="code-box hidden"></pre>
         </div>
       </section>
     </main>
