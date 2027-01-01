@@ -16,11 +16,13 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            bin: rtctl.exe
+            bin: rtctl-desktop.exe
+            out_name: rtctl.exe
             archive: rtctl-windows-x64-portable.zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            bin: rtctl
+            bin: rtctl-desktop
+            out_name: rtctl
             archive: rtctl-linux-x64-portable.tar.gz
 
     runs-on: ${{ matrix.os }}
@@ -30,15 +32,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build -p rtctl --release --target ${{ matrix.target }}
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Build Tauri desktop release binary
+        working-directory: apps/desktop/src-tauri
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Windows portable zip
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          Copy-Item "apps/desktop/src-tauri/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.out_name }}"
           Copy-Item "README.md" "dist/README.md"
           Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.archive }}" -Force
 
@@ -46,7 +58,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          cp "apps/desktop/src-tauri/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.out_name }}"
           cp README.md dist/README.md
           tar -czf "${{ matrix.archive }}" -C dist .
 

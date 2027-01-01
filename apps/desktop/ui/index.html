@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rtctl — Smart Router Assistant</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo-badge">rt</div>
+        <div>
+          <div class="brand-name">rtctl</div>
+          <div class="brand-sub">v0.2.0 · Keenetic</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="overview">Обзор и советы</button>
+        <button class="nav-item" data-tab="catalog">База маршрутов</button>
+        <button class="nav-item" data-tab="amnezia">AmneziaWG</button>
+        <button class="nav-item" data-tab="backups">Бэкапы и откат</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <label class="field-label" for="model-select">Модель роутера</label>
+        <select id="model-select">
+          <option value="Keenetic Start (KN-1111)">Keenetic Start (Low)</option>
+          <option value="Keenetic Speedster (KN-3010)">Keenetic Speedster (Mid)</option>
+          <option value="Keenetic Ultra (KN-1811)">Keenetic Ultra (High)</option>
+        </select>
+        <div id="conn-pill" class="pill pill-demo">Демо-режим</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <section id="tab-overview" class="tab active">
+        <header class="page-header">
+          <div>
+            <h1>Обзор и рекомендации</h1>
+            <p class="muted">Оценка запаса прочности роутера, нагрузка и быстрые оптимизации</p>
+          </div>
+          <button id="btn-optimize-selected" class="btn btn-primary">Схлопнуть выбранные маршруты</button>
+        </header>
+
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-label">Класс устройства</div>
+            <div id="stat-tier" class="stat-value">Low</div>
+            <div id="stat-model" class="muted small">Keenetic Start (KN-1111)</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Выбранные маршруты</div>
+            <div id="stat-routes" class="stat-value">0</div>
+            <div id="stat-budget" class="muted small">Бюджет модели: 300</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Оценка нагрузки</div>
+            <div id="stat-load" class="stat-value ok">В норме</div>
+            <div class="muted small">Рекомендуется CIDR-агрегация</div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-title">Рекомендация для этой модели</div>
+          <p id="model-recommendation" class="body-text">Загрузка профиля...</p>
+        </div>
+
+        <div id="optimize-result" class="card mt-16 hidden">
+          <div class="card-title">Результат оптимизации маршрутов</div>
+          <p id="optimize-summary" class="body-text"></p>
+          <pre id="optimize-output" class="code-box"></pre>
+        </div>
+      </section>
+
+      <section id="tab-catalog" class="tab">
+        <header class="page-header">
+          <div>
+            <h1>Встроенная база маршрутов</h1>
+            <p class="muted">Прозрачный каталог групп: домены, подсети и влияние на CPU</p>
+          </div>
+        </header>
+        <div id="catalog-list" class="stack"></div>
+      </section>
+
+      <section id="tab-amnezia" class="tab">
+        <header class="page-header">
+          <div>
+            <h1>AmneziaWG / WireGuard</h1>
+            <p class="muted">Вставьте конфиг .conf прямо из буфера обмена — программа подготовит план команд (dry-run)</p>
+          </div>
+        </header>
+        <div class="card">
+          <div class="row-gap">
+            <div class="flex-1">
+              <label class="field-label" for="awg-iface">Имя интерфейса</label>
+              <input id="awg-iface" type="text" value="Wireguard0" />
+            </div>
+          </div>
+          <label class="field-label mt-12" for="awg-input">Конфиг AmneziaWG (.conf)</label>
+          <textarea id="awg-input" rows="10" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.8.1.2/32&#10;Jc = 4&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 1.2.3.4:51820"></textarea>
+          <div class="mt-12">
+            <button id="btn-plan-awg" class="btn btn-primary">Построить план команд (dry-run)</button>
+          </div>
+        </div>
+        <div id="awg-plan-card" class="card mt-16 hidden">
+          <div class="card-title" id="awg-plan-title">План команд</div>
+          <div id="awg-plan-warnings" class="warnings"></div>
+          <pre id="awg-plan-output" class="code-box"></pre>
+        </div>
+      </section>
+
+      <section id="tab-backups" class="tab">
+        <header class="page-header">
+          <div>
+            <h1>Бэкапы и откат</h1>
+            <p class="muted">Автоматические снимки running-config перед любыми изменениями на роутере</p>
+          </div>
+        </header>
+        <div class="card">
+          <div class="card-title">Подключение к роутеру</div>
+          <p class="muted">В следующей версии сюда будет подключён прямой RCI HTTP API Keenetic для снятия реальных бэкапов и применения настроек в 1 клик с автооткатом.</p>
+          <div class="row-gap mt-12">
+            <input type="text" placeholder="192.168.1.1" value="192.168.1.1" disabled />
+            <input type="text" placeholder="admin" value="admin" disabled />
+            <button class="btn" disabled>Подключиться (скоро)</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

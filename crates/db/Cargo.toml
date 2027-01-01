@@ -1,0 +1,9 @@
+[package]
+name = "rtctl-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rtctl-core = { path = "../core" }
