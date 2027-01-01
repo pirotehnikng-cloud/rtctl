@@ -20,3 +20,15 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --workspace --release
+
+  check-desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+      - name: Check Tauri desktop build
+        working-directory: apps/desktop/src-tauri
+        run: cargo check
