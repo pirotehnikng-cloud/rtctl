@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -8,7 +9,7 @@ use rtctl_core::DeviceInfo;
 #[command(name = "rtctl", version, about = "Smart router & AmneziaWG configuration assistant")]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -43,6 +44,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Some(cmd) => run_command(cmd)?,
+        None => run_interactive_menu()?,
+    }
+
+    Ok(())
+}
+
+fn run_command(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
         Commands::Parse { file } => {
             let content = fs::read_to_string(file)?;
             let cfg = rtctl_amnezia::parse_conf(&content)?;
@@ -82,6 +92,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for cidr in summarized {
                 println!("{cidr}");
             }
+        }
+    }
+
+    Ok(())
+}
+
+fn prompt(label: &str) -> io::Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim().trim_matches('"').to_string())
+}
+
+fn run_interactive_menu() -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        r#"
+   ╭────────────────────╮
+   │   ◆──╮   ╭──► VPN  │   rtctl v{}
+   │      ├───┤         │   Smart router & AmneziaWG assistant
+   │   ◆──╯   ╰──► ISP  │
+   ╰────────────────────╯"#,
+        env!("CARGO_PKG_VERSION")
+    );
+
+    loop {
+        println!();
+        println!("Выберите действие:");
+        println!("  1) Разобрать конфиг AmneziaWG / WireGuard (.conf)");
+        println!("  2) Построить план команд для Keenetic (dry-run)");
+        println!("  3) Оптимизировать список маршрутов (IPv4 CIDR)");
+        println!("  0) Выход");
+
+        let choice = prompt("\n> ")?;
+        let result = match choice.as_str() {
+            "1" => {
+                let file = prompt("Путь к .conf файлу: ")?;
+                run_command(Commands::Parse { file: PathBuf::from(file) })
+            }
+            "2" => {
+                let file = prompt("Путь к .conf файлу: ")?;
+                let model = prompt("Модель роутера [Keenetic Start]: ")?;
+                let iface = prompt("Имя интерфейса [Wireguard0]: ")?;
+                run_command(Commands::Plan {
+                    file: PathBuf::from(file),
+                    model: if model.is_empty() { "Keenetic Start".into() } else { model },
+                    iface: if iface.is_empty() { "Wireguard0".into() } else { iface },
+                })
+            }
+            "3" => {
+                let file = prompt("Путь к файлу со списком IP/CIDR: ")?;
+                let model = prompt("Модель роутера [Keenetic Start]: ")?;
+                run_command(Commands::OptimizeRoutes {
+                    file: PathBuf::from(file),
+                    model: if model.is_empty() { "Keenetic Start".into() } else { model },
+                })
+            }
+            "0" | "q" | "exit" => break,
+            _ => {
+                println!("Неизвестный пункт меню. Введите 1, 2, 3 или 0.");
+                Ok(())
+            }
+        };
+
+        if let Err(err) = result {
+            eprintln!("Ошибка: {err}");
         }
     }
 
