@@ -80,6 +80,7 @@ struct StaticRouteRecord {
     gateway: Option<String>,
     interface: String,
     cidr: Option<String>,
+    raw_cli: Option<String>,
 }
 
 #[derive(Clone)]
@@ -144,8 +145,8 @@ impl RciClient {
         let version = self.get_json("/rci/show/version").await?;
         let system = self.get_json("/rci/show/system").await.unwrap_or(Value::Null);
         let routes_val = self.get_json("/rci/show/ip/route").await.unwrap_or(Value::Null);
-        let static_val = self.get_json("/rci/ip/route").await.unwrap_or(Value::Null);
         let ifaces_val = self.get_json("/rci/show/interface").await.unwrap_or(Value::Null);
+        let static_records = self.fetch_all_static_routes().await.unwrap_or_default();
 
         let model = pick_str(&version, &["device", "model", "description"])
             .unwrap_or_else(|| "Keenetic".to_string());
@@ -168,7 +169,6 @@ impl RciClient {
 
         let routes = parse_routes(&routes_val);
         let route_count = routes.len();
-        let static_records = parse_static_routes(&static_val);
         let static_route_count = static_records.len();
         let interfaces = parse_interfaces(&ifaces_val);
 
@@ -328,15 +328,16 @@ impl RciClient {
 
     /// Compresses all configured static IPv4 routes on `iface` via CIDR summarization.
     pub async fn compress_interface_routes(&self, iface: &str) -> Result<ApplyReport, RtError> {
-        let static_val = self.get_json("/rci/ip/route").await?;
-        let records: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+        let records: Vec<StaticRouteRecord> = self
+            .fetch_all_static_routes()
+            .await?
             .into_iter()
             .filter(|r| r.interface.eq_ignore_ascii_case(iface))
             .collect();
 
         if records.is_empty() {
             return Err(RtError::Config(format!(
-                "В /rci/ip/route не найдено статических маршрутов для {iface}"
+                "Не найдено статических маршрутов для {iface}"
             )));
         }
 
@@ -348,7 +349,7 @@ impl RciClient {
 
         let mut ops = Vec::with_capacity(records.len() + summarized.len() + 1);
         for rec in &records {
-            ops.push(build_route_op(rec, true));
+            ops.push(build_route_remove_op(rec));
         }
         for cidr in &summarized {
             if let Some(op) = build_cidr_add_op(cidr, iface) {
@@ -365,10 +366,11 @@ impl RciClient {
         })
     }
 
-    /// Fetches all configured static IPv4 CIDRs on `iface` from `/rci/ip/route`.
+    /// Fetches all configured static IPv4 CIDRs on `iface` with RCI + running-config fallback.
     pub async fn fetch_interface_static_cidrs(&self, iface: &str) -> Result<Vec<String>, RtError> {
-        let static_val = self.get_json("/rci/ip/route").await?;
-        let cidrs = parse_static_routes(&static_val)
+        let cidrs = self
+            .fetch_all_static_routes()
+            .await?
             .into_iter()
             .filter(|r| r.interface.eq_ignore_ascii_case(iface))
             .filter_map(|r| r.cidr)
@@ -386,8 +388,9 @@ impl RciClient {
     ) -> Result<ApplyReport, RtError> {
         let remove_set: std::collections::HashSet<&str> =
             remove_cidrs.iter().map(|s| s.as_str()).collect();
-        let static_val = self.get_json("/rci/ip/route").await?;
-        let to_remove: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+        let to_remove: Vec<StaticRouteRecord> = self
+            .fetch_all_static_routes()
+            .await?
             .into_iter()
             .filter(|r| {
                 r.interface.eq_ignore_ascii_case(iface)
@@ -398,7 +401,7 @@ impl RciClient {
         let removed_count = to_remove.len();
         let mut ops = Vec::with_capacity(removed_count + add_cidrs.len() + 1);
         for rec in &to_remove {
-            ops.push(build_route_op(rec, true));
+            ops.push(build_route_remove_op(rec));
         }
         let mut added_count = 0usize;
         for cidr in add_cidrs {
@@ -428,8 +431,9 @@ impl RciClient {
 
     /// Deletes all configured static IPv4 routes on `iface`.
     pub async fn clear_interface_routes(&self, iface: &str) -> Result<ApplyReport, RtError> {
-        let static_val = self.get_json("/rci/ip/route").await?;
-        let records: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+        let records: Vec<StaticRouteRecord> = self
+            .fetch_all_static_routes()
+            .await?
             .into_iter()
             .filter(|r| r.interface.eq_ignore_ascii_case(iface))
             .collect();
@@ -443,7 +447,7 @@ impl RciClient {
         }
 
         let count = records.len();
-        let mut ops: Vec<Value> = records.iter().map(|r| build_route_op(r, true)).collect();
+        let mut ops: Vec<Value> = records.iter().map(build_route_remove_op).collect();
         ops.push(json!({"system": {"configuration": {"save": {}}}}));
         self.post_rci_batched(&ops).await?;
 
@@ -577,6 +581,29 @@ impl RciClient {
         })
     }
 
+    async fn fetch_all_static_routes(&self) -> Result<Vec<StaticRouteRecord>, RtError> {
+        for path in ["/rci/ip/route", "/rci/show/sc/ip/route"] {
+            if let Ok(val) = self.get_json(path).await {
+                let parsed = parse_static_routes(&val);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // Reliable fallback across all KeeneticOS versions (works even when Wireguard0 is down):
+        let txt_url = format!("{}/ci/running-config.txt", self.base_url);
+        if let Ok(resp) = self.http.get(&txt_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    return Ok(parse_running_config_routes(&text));
+                }
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
     async fn post_rci_batched(&self, ops: &[Value]) -> Result<(), RtError> {
         let url = format!("{}/rci/", self.base_url);
         for chunk in ops.chunks(80) {
@@ -614,21 +641,32 @@ impl RciClient {
             )));
         }
 
-        resp.json::<Value>()
+        let body = resp
+            .text()
             .await
+            .map_err(|e| RtError::Connection(format!("failed reading {path}: {e}")))?;
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+
+        serde_json::from_str::<Value>(&body)
             .map_err(|e| RtError::Config(format!("invalid JSON from {path}: {e}")))
     }
 }
 
-fn build_route_op(rec: &StaticRouteRecord, remove: bool) -> Value {
-    let mut obj = serde_json::Map::new();
-    if remove {
-        obj.insert("no".into(), json!(true));
+fn build_route_remove_op(rec: &StaticRouteRecord) -> Value {
+    if let Some(cli) = &rec.raw_cli {
+        return json!({"parse": format!("no {cli}")});
     }
+    let mut obj = serde_json::Map::new();
+    obj.insert("no".into(), json!(true));
     if let Some(host) = &rec.host {
         obj.insert("host".into(), json!(host));
-    } else if let (Some(net), Some(mask)) = (&rec.network, &rec.mask) {
+    }
+    if let Some(net) = &rec.network {
         obj.insert("network".into(), json!(net));
+    }
+    if let Some(mask) = &rec.mask {
         obj.insert("mask".into(), json!(mask));
     }
     if let Some(gw) = &rec.gateway {
@@ -755,9 +793,20 @@ fn parse_interfaces(val: &Value) -> Vec<InterfaceInfo> {
 }
 
 fn parse_static_routes(val: &Value) -> Vec<StaticRouteRecord> {
-    let Some(arr) = val.as_array() else {
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(a) = val.get("route").and_then(|v| v.as_array()) {
+        a
+    } else if let Some(a) = val
+        .get("ip")
+        .and_then(|ip| ip.get("route"))
+        .and_then(|v| v.as_array())
+    {
+        a
+    } else {
         return Vec::new();
     };
+
     let mut out = Vec::new();
     for item in arr {
         let interface = match pick_str(item, &["interface"]) {
@@ -769,12 +818,15 @@ fn parse_static_routes(val: &Value) -> Vec<StaticRouteRecord> {
         let mask = pick_str(item, &["mask"]);
         let gateway = pick_str(item, &["gateway"]);
 
-        let cidr = if let Some(h) = &host {
-            Some(format!("{h}/32"))
-        } else if let (Some(n), Some(m)) = (&network, &mask) {
-            mask_to_prefix(m).map(|p| format!("{n}/{p}"))
-        } else {
-            None
+        let addr = network.as_ref().or(host.as_ref());
+        let cidr = match (addr, &mask) {
+            (Some(a), Some(m)) => mask_to_prefix(m).map(|p| format!("{a}/{p}")),
+            (Some(a), None) => Some(if a.contains('/') {
+                a.clone()
+            } else {
+                format!("{a}/32")
+            }),
+            _ => None,
         };
 
         out.push(StaticRouteRecord {
@@ -784,9 +836,87 @@ fn parse_static_routes(val: &Value) -> Vec<StaticRouteRecord> {
             gateway,
             interface,
             cidr,
+            raw_cli: None,
         });
     }
     out
+}
+
+fn parse_running_config_routes(raw_cfg: &str) -> Vec<StaticRouteRecord> {
+    let mut out = Vec::new();
+    for raw_line in raw_cfg.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with("ip route ") {
+            continue;
+        }
+        // Strip trailing comments if any (`!` or `comment`)
+        let body = line.split(" comment ").next().unwrap_or(line).trim();
+        let tokens: Vec<&str> = body.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let dest = tokens[2];
+        let mut idx = 3usize;
+        let mut mask = None;
+        if idx < tokens.len() && tokens[idx].parse::<Ipv4Addr>().is_ok() {
+            // Check if token[3] is a subnet mask (starts with 255/254/252/248/240/224/192/128/0 and followed by gateway or interface)
+            if is_subnet_mask(tokens[idx]) && idx + 1 < tokens.len() {
+                mask = Some(tokens[idx].to_string());
+                idx += 1;
+            }
+        }
+        let mut gateway = None;
+        if idx < tokens.len() && tokens[idx].parse::<Ipv4Addr>().is_ok() {
+            gateway = Some(tokens[idx].to_string());
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let interface = tokens[idx];
+        if interface.eq_ignore_ascii_case("auto") || interface.eq_ignore_ascii_case("reject") {
+            continue;
+        }
+
+        let cidr = match &mask {
+            Some(m) => mask_to_prefix(m).map(|p| format!("{dest}/{p}")),
+            None => Some(if dest.contains('/') {
+                dest.to_string()
+            } else {
+                format!("{dest}/32")
+            }),
+        };
+
+        // Keep exact CLI prefix up to interface (without `auto` / `comment`) for clean `no ip route ...`
+        let cli_base = tokens[..=idx].join(" ");
+        out.push(StaticRouteRecord {
+            network: if mask.is_some() {
+                Some(dest.to_string())
+            } else {
+                None
+            },
+            mask,
+            host: if dest.parse::<Ipv4Addr>().is_ok() {
+                Some(dest.to_string())
+            } else {
+                None
+            },
+            gateway,
+            interface: interface.to_string(),
+            cidr,
+            raw_cli: Some(cli_base),
+        });
+    }
+    out
+}
+
+fn is_subnet_mask(s: &str) -> bool {
+    let Ok(ip) = s.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let val: u32 = ip.into();
+    // Valid IPv4 netmask has contiguous 1s followed by contiguous 0s (and usually >= /1 or 0.0.0.0)
+    val.leading_ones() + val.trailing_zeros() == 32
 }
 
 fn mask_to_prefix(mask: &str) -> Option<u32> {
@@ -838,5 +968,28 @@ mod tests {
     fn converts_mask_to_prefix() {
         assert_eq!(mask_to_prefix("255.255.0.0"), Some(16));
         assert_eq!(mask_to_prefix("255.255.255.128"), Some(25));
+    }
+
+    #[test]
+    fn parses_running_config_routes_and_nested_rci() {
+        let cfg = "\
+ip route 1.9.0.0 255.255.0.0 Wireguard0 auto
+ip route 8.8.8.8 255.255.255.255 10.0.0.1 Wireguard0
+ip route 162.159.128.0 255.255.240.0 Wireguard0 auto comment Discord
+";
+        let recs = parse_running_config_routes(cfg);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].cidr.as_deref(), Some("1.9.0.0/16"));
+        assert_eq!(recs[1].cidr.as_deref(), Some("8.8.8.8/32"));
+        assert_eq!(recs[2].raw_cli.as_deref(), Some("ip route 162.159.128.0 255.255.240.0 Wireguard0"));
+
+        let nested = serde_json::json!({
+            "route": [
+                {"host": "1.9.0.0", "mask": "255.255.0.0", "interface": "Wireguard0"}
+            ]
+        });
+        let parsed = parse_static_routes(&nested);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].cidr.as_deref(), Some("1.9.0.0/16"));
     }
 }
