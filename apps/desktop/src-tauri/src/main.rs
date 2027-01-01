@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 use rtctl_core::{BackupSnapshot, ChangePlan, DeviceInfo, RouterTier};
 use rtctl_db::{CatalogSnapshot, RouteGroup, ServiceItem};
-use rtctl_keenetic::rci::{ApplyReport, RciClient, RouterSnapshot};
+use rtctl_keenetic::{
+    rci::{ApplyReport, RciClient, RouterSnapshot},
+    KnownServiceCidrs, RouteAuditReport,
+};
 use serde::Serialize;
 use tauri::{async_runtime::Mutex, Manager, State};
 
@@ -252,11 +255,83 @@ async fn auto_backup(
     Some(id)
 }
 
+async fn collect_db_cidrs(state: &State<'_, AppState>) -> Vec<KnownServiceCidrs> {
+    if state.full_catalog.lock().await.is_none() {
+        if let Ok(snap) = rtctl_db::fetch_unified_catalog().await {
+            *state.full_catalog.lock().await = Some(snap);
+        }
+    }
+    if let Some(cat) = state.full_catalog.lock().await.as_ref() {
+        return cat
+            .services
+            .iter()
+            .filter(|s| !s.cidrs.is_empty())
+            .map(|s| KnownServiceCidrs {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                cidrs: s.cidrs.clone(),
+            })
+            .collect();
+    }
+    rtctl_db::builtin_catalog()
+        .into_iter()
+        .filter(|g| !g.cidrs.is_empty())
+        .map(|g| KnownServiceCidrs {
+            id: g.id,
+            name: g.name,
+            cidrs: g.cidrs,
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn audit_router_routes(
+    iface: String,
+    state: State<'_, AppState>,
+) -> Result<RouteAuditReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let router_cidrs = client
+        .fetch_interface_static_cidrs(&iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db = collect_db_cidrs(&state).await;
+    Ok(rtctl_keenetic::audit_routes_against_db(&iface, &router_cidrs, &db))
+}
+
+#[tauri::command]
+async fn apply_audit_action(
+    iface: String,
+    remove_cidrs: Vec<String>,
+    add_cidrs: Vec<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let backup_id = auto_backup(&app, &state, &client).await;
+    let mut rep = client
+        .replace_interface_cidrs(&iface, &remove_cidrs, &add_cidrs)
+        .await
+        .map_err(|e| e.to_string())?;
+    rep.backup_id = backup_id;
+    Ok(rep)
+}
+
 #[tauri::command]
 async fn apply_selection_to_router(
     service_ids: Vec<String>,
     mode: String,
     iface: String,
+    clean_known_first: Option<bool>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ApplyReport, String> {
@@ -272,6 +347,19 @@ async fn apply_selection_to_router(
     }
 
     let backup_id = auto_backup(&app, &state, &client).await;
+
+    if clean_known_first.unwrap_or(false) {
+        if let Ok(router_cidrs) = client.fetch_interface_static_cidrs(&iface).await {
+            let db = collect_db_cidrs(&state).await;
+            let audit = rtctl_keenetic::audit_routes_against_db(&iface, &router_cidrs, &db);
+            if !audit.matched_routes.is_empty() {
+                client
+                    .replace_interface_cidrs(&iface, &audit.matched_routes, &[])
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
 
     let mut report = if mode == "dns" {
         let domains: Vec<String> = items.into_iter().flat_map(|i| i.domains).collect();
@@ -449,6 +537,8 @@ fn main() {
             plan_amnezia_config,
             optimize_routes,
             preview_selection,
+            audit_router_routes,
+            apply_audit_action,
             apply_selection_to_router,
             compress_router_routes,
             clear_router_routes,

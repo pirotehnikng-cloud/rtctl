@@ -365,6 +365,67 @@ impl RciClient {
         })
     }
 
+    /// Fetches all configured static IPv4 CIDRs on `iface` from `/rci/ip/route`.
+    pub async fn fetch_interface_static_cidrs(&self, iface: &str) -> Result<Vec<String>, RtError> {
+        let static_val = self.get_json("/rci/ip/route").await?;
+        let cidrs = parse_static_routes(&static_val)
+            .into_iter()
+            .filter(|r| r.interface.eq_ignore_ascii_case(iface))
+            .filter_map(|r| r.cidr)
+            .collect();
+        Ok(cidrs)
+    }
+
+    /// Selectively removes `remove_cidrs` on `iface` and optionally adds `add_cidrs`,
+    /// keeping all other routes on `iface` untouched.
+    pub async fn replace_interface_cidrs(
+        &self,
+        iface: &str,
+        remove_cidrs: &[String],
+        add_cidrs: &[String],
+    ) -> Result<ApplyReport, RtError> {
+        let remove_set: std::collections::HashSet<&str> =
+            remove_cidrs.iter().map(|s| s.as_str()).collect();
+        let static_val = self.get_json("/rci/ip/route").await?;
+        let to_remove: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+            .into_iter()
+            .filter(|r| {
+                r.interface.eq_ignore_ascii_case(iface)
+                    && r.cidr.as_deref().is_some_and(|c| remove_set.contains(c))
+            })
+            .collect();
+
+        let removed_count = to_remove.len();
+        let mut ops = Vec::with_capacity(removed_count + add_cidrs.len() + 1);
+        for rec in &to_remove {
+            ops.push(build_route_op(rec, true));
+        }
+        let mut added_count = 0usize;
+        for cidr in add_cidrs {
+            if let Some(op) = build_cidr_add_op(cidr, iface) {
+                ops.push(op);
+                added_count += 1;
+            }
+        }
+        if ops.is_empty() {
+            return Ok(ApplyReport {
+                summary: format!("На {iface} нечего менять"),
+                applied_items: 0,
+                backup_id: None,
+            });
+        }
+        ops.push(json!({"system": {"configuration": {"save": {}}}}));
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!(
+                "{iface}: удалено {removed_count}, добавлено {added_count} (остальные маршруты сохранены)"
+            ),
+            applied_items: removed_count + added_count,
+            backup_id: None,
+        })
+    }
+
     /// Deletes all configured static IPv4 routes on `iface`.
     pub async fn clear_interface_routes(&self, iface: &str) -> Result<ApplyReport, RtError> {
         let static_val = self.get_json("/rci/ip/route").await?;

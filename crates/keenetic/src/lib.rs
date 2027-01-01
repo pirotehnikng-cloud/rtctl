@@ -25,6 +25,25 @@ pub struct DomainPrepReport {
     pub chunks: Vec<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnownServiceCidrs {
+    pub id: String,
+    pub name: String,
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteAuditReport {
+    pub interface: String,
+    pub total_routes: usize,
+    pub matched_routes: Vec<String>,
+    pub matched_services: Vec<String>,
+    pub unmatched_routes: Vec<String>,
+    pub unmatched_compressed: Vec<String>,
+    pub unmatched_warnings: Vec<String>,
+    pub alternatives: Vec<String>,
+}
+
 /// Classifies a Keenetic model name into a rough hardware performance tier.
 pub fn classify_tier(model: &str) -> RouterTier {
     let m = model.to_ascii_lowercase();
@@ -206,6 +225,95 @@ pub fn prepare_keenetic_dns_domains(inputs: &[String], chunk_size: usize) -> Dom
     }
 }
 
+/// Audits existing router static CIDRs against known service CIDR ranges,
+/// separating known service routes from unknown/custom routes and proposing safe alternatives.
+pub fn audit_routes_against_db(
+    interface: &str,
+    router_cidrs: &[String],
+    db_services: &[KnownServiceCidrs],
+) -> RouteAuditReport {
+    let mut parsed_services: Vec<(&KnownServiceCidrs, Vec<(u32, u32)>)> = Vec::new();
+    for svc in db_services {
+        let ranges: Vec<(u32, u32)> = svc
+            .cidrs
+            .iter()
+            .filter_map(|c| parse_cidr_range(c))
+            .collect();
+        if !ranges.is_empty() {
+            parsed_services.push((svc, merge_ranges(ranges)));
+        }
+    }
+
+    let mut matched_routes = Vec::new();
+    let mut unmatched_routes = Vec::new();
+    let mut matched_services_set = BTreeSet::new();
+
+    for raw in router_cidrs {
+        let Some((rs, re)) = parse_cidr_range(raw) else {
+            continue;
+        };
+        let mut found_match = false;
+        for (svc, ranges) in &parsed_services {
+            // Check overlap (or containment) between router CIDR and known service CIDR
+            if ranges.iter().any(|&(ks, ke)| rs <= ke && re >= ks) {
+                found_match = true;
+                matched_services_set.insert(svc.name.clone());
+            }
+        }
+        if found_match {
+            matched_routes.push(raw.clone());
+        } else {
+            unmatched_routes.push(raw.clone());
+        }
+    }
+
+    let unmatched_safe = safe_process_ipv4_cidrs(&unmatched_routes);
+    let mut unmatched_warnings = unmatched_safe.broad_warnings.clone();
+    if unmatched_safe.trimmed_or_dropped > 0 {
+        unmatched_warnings.push(format!(
+            "{} неизвестных записей пересекаются с локальными/служебными сетями — безопасная обработка обрежет их.",
+            unmatched_safe.trimmed_or_dropped
+        ));
+    }
+
+    let mut alternatives = Vec::new();
+    if !matched_routes.is_empty() {
+        alternatives.push(format!(
+            "Найдено {} маршрутов, совпадающих с базой ({}). Их можно удалить или заменить на DNS-маршрутизацию, не трогая ваши личные IP.",
+            matched_routes.len(),
+            matched_services_set.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if unmatched_routes.is_empty() {
+        alternatives.push("Все маршруты на этом интерфейсе есть в базе — неизвестных пользовательских IP нет.".into());
+    } else {
+        if unmatched_safe.output_count < unmatched_routes.len() {
+            alternatives.push(format!(
+                "Альтернатива для {} неизвестных IP: можно сжать их до {} подсетей (экономия {} записей без потери адресов).",
+                unmatched_routes.len(),
+                unmatched_safe.output_count,
+                unmatched_routes.len().saturating_sub(unmatched_safe.output_count)
+            ));
+        } else {
+            alternatives.push(format!(
+                "{} неизвестных IP можно оставить как есть (защита от удаления) либо при необходимости заменить на доменную группу из v2fly.",
+                unmatched_routes.len()
+            ));
+        }
+    }
+
+    RouteAuditReport {
+        interface: interface.to_string(),
+        total_routes: matched_routes.len() + unmatched_routes.len(),
+        matched_routes,
+        matched_services: matched_services_set.into_iter().collect(),
+        unmatched_routes,
+        unmatched_compressed: unmatched_safe.cidrs,
+        unmatched_warnings,
+        alternatives,
+    }
+}
+
 fn parent_domains(dom: &str) -> impl Iterator<Item = String> + '_ {
     dom.match_indices('.').map(|(idx, _)| dom[idx + 1..].to_string())
 }
@@ -362,5 +470,24 @@ mod tests {
         assert_eq!(rep.output_count, 2);
         assert_eq!(rep.absorbed_subdomains, 1);
         assert_eq!(rep.chunks.len(), 1);
+    }
+
+    #[test]
+    fn audits_known_vs_custom_routes() {
+        let router = vec![
+            "162.159.128.0/24".to_string(),
+            "203.0.113.10/32".to_string(),
+            "198.51.100.1/32".to_string(),
+            "8.8.8.0/24".to_string(),
+        ];
+        let db = vec![KnownServiceCidrs {
+            id: "discord".into(),
+            name: "Discord".into(),
+            cidrs: vec!["162.159.128.0/20".into()],
+        }];
+        let audit = audit_routes_against_db("Wireguard0", &router, &db);
+        assert_eq!(audit.matched_routes, vec!["162.159.128.0/24"]);
+        assert_eq!(audit.matched_services, vec!["Discord"]);
+        assert_eq!(audit.unmatched_routes.len(), 3);
     }
 }

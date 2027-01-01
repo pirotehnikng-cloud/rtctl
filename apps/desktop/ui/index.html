@@ -13,7 +13,7 @@
         <div class="logo-badge">rt</div>
         <div>
           <div class="brand-name">rtctl</div>
-          <div class="brand-sub">v0.4.0 · Keenetic</div>
+          <div class="brand-sub">v0.5.0 · Keenetic</div>
         </div>
       </div>
 
@@ -82,6 +82,47 @@
           <div id="suggestions-list" class="stack mt-12"></div>
         </div>
 
+        <div id="audit-card" class="card mt-16 hidden">
+          <div class="row-gap" style="justify-content:space-between;">
+            <div>
+              <div class="card-title" style="margin-bottom:4px;">Аудит маршрутов: свои IP vs база OpenCCK</div>
+              <div class="muted small">Показывает, какие IP есть в базе (можно заменить на DNS/сжать), а каких нет — чтобы не удалить ваши личные маршруты</div>
+            </div>
+            <div class="row-gap">
+              <select id="audit-iface" style="width:auto;"></select>
+              <button id="btn-run-audit" class="btn btn-primary">Сверить с базой</button>
+            </div>
+          </div>
+          <div id="audit-status" class="muted small mt-12"></div>
+          <div id="audit-result" class="hidden mt-12">
+            <div class="grid-3">
+              <div class="card">
+                <div class="card-label">Совпало с базой</div>
+                <div id="audit-matched-count" class="stat-value warn">0</div>
+                <div id="audit-matched-services" class="muted small"></div>
+              </div>
+              <div class="card">
+                <div class="card-label">Нет в базе (ваши IP)</div>
+                <div id="audit-custom-count" class="stat-value ok">0</div>
+                <div class="muted small">Не удаляются по умолчанию</div>
+              </div>
+              <div class="card">
+                <div class="card-label">Альтернатива для своих IP</div>
+                <div id="audit-custom-compressed" class="stat-value">0</div>
+                <div class="muted small">После безопасного сжатия</div>
+              </div>
+            </div>
+            <ul id="audit-alternatives" class="diag-list"></ul>
+            <div id="audit-warnings" class="warnings mt-12"></div>
+            <div class="row-gap mt-12">
+              <button id="btn-audit-remove-known" class="btn btn-primary">Удалить только известные (свои IP оставить!)</button>
+              <button id="btn-audit-compress-custom" class="btn">Сжать только неизвестные IP</button>
+            </div>
+            <div class="field-label mt-12">Неизвестные IP/подсети (которых нет в базе):</div>
+            <pre id="audit-custom-preview" class="code-box"></pre>
+          </div>
+        </div>
+
         <div id="live-routes-card" class="card mt-16 hidden">
           <div class="card-title">Активные маршруты на роутере (первые 100)</div>
           <div class="table-wrap">
@@ -139,6 +180,10 @@
             <button id="btn-preview-selection" class="btn">Проверить и собрать</button>
             <button id="btn-apply-selection" class="btn btn-primary" disabled>Применить на роутер</button>
           </div>
+          <label class="row-gap mt-12" style="cursor:pointer;">
+            <input id="cat-clean-known" type="checkbox" style="width:auto;" checked />
+            <span class="small">Перед применением очистить только найденные в базе старые IP-маршруты (неизвестные/свои IP оставить на роутере)</span>
+          </label>
           <div id="catalog-status" class="muted small mt-12">Загружен базовый каталог (20 категорий). Нажмите «Загрузить полную базу» для всех ~1100+ сервисов.</div>
         </div>
 

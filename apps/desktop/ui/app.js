@@ -7,6 +7,7 @@ const state = {
   budget: 300,
   connected: false,
   liveSnapshot: null,
+  lastAudit: null,
   search: "",
   category: "all",
 };
@@ -167,17 +168,42 @@ function renderSuggestions(snap) {
 }
 
 function populateInterfaces(snap) {
-  const sel = document.getElementById("cat-iface");
   const vpns = snap.interfaces.filter((i) => i.is_vpn);
   const items = vpns.length ? vpns : snap.interfaces;
   if (!items.length) return;
-  sel.innerHTML = "";
-  for (const iface of items) {
-    const opt = document.createElement("option");
-    opt.value = iface.id;
-    opt.textContent = `${iface.id} (${iface.up ? "up" : "down"})`;
-    sel.appendChild(opt);
+  for (const id of ["cat-iface", "audit-iface"]) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    sel.innerHTML = "";
+    for (const iface of items) {
+      const opt = document.createElement("option");
+      opt.value = iface.id;
+      opt.textContent = `${iface.id} (${iface.up ? "up" : "down"})`;
+      sel.appendChild(opt);
+    }
   }
+}
+
+function renderAuditReport(audit) {
+  state.lastAudit = audit;
+  document.getElementById("audit-result").classList.remove("hidden");
+  document.getElementById("audit-matched-count").textContent = String(audit.matched_routes.length);
+  document.getElementById("audit-matched-services").textContent =
+    audit.matched_services.slice(0, 5).join(", ") || "Нет совпадений";
+  document.getElementById("audit-custom-count").textContent = String(audit.unmatched_routes.length);
+  document.getElementById("audit-custom-compressed").textContent = String(audit.unmatched_compressed.length);
+
+  document.getElementById("audit-alternatives").innerHTML =
+    audit.alternatives.map((a) => `<li>${a}</li>`).join("");
+  document.getElementById("audit-warnings").innerHTML =
+    audit.unmatched_warnings.map((w) => `<div>⚠ ${w}</div>`).join("");
+  document.getElementById("audit-custom-preview").textContent =
+    audit.unmatched_routes.join("\n") || "Неизвестных IP нет — все маршруты есть в базе.";
+
+  document.getElementById("btn-audit-remove-known").disabled = audit.matched_routes.length === 0;
+  document.getElementById("btn-audit-compress-custom").disabled =
+    audit.unmatched_routes.length === 0 ||
+    audit.unmatched_compressed.length >= audit.unmatched_routes.length;
 }
 
 function applyLiveSnapshot(snap) {
@@ -192,6 +218,7 @@ function applyLiveSnapshot(snap) {
   document.getElementById("btn-refresh-live").classList.remove("hidden");
   document.getElementById("btn-disconnect").classList.remove("hidden");
   document.getElementById("btn-backup-now").classList.remove("hidden");
+  document.getElementById("audit-card").classList.remove("hidden");
 
   const cpu = snap.cpu_load_pct !== null ? `${snap.cpu_load_pct}%` : "—";
   const ram = snap.memory_used_pct !== null ? `${snap.memory_used_pct}%` : "—";
@@ -236,6 +263,9 @@ function clearLiveSnapshot() {
   document.getElementById("btn-disconnect").classList.add("hidden");
   document.getElementById("btn-backup-now").classList.add("hidden");
   document.getElementById("actions-card").classList.add("hidden");
+  document.getElementById("audit-card").classList.add("hidden");
+  document.getElementById("audit-result").classList.add("hidden");
+  state.lastAudit = null;
   document.getElementById("live-routes-card").classList.add("hidden");
   document.getElementById("diagnostics-list").innerHTML = "";
   document.getElementById("stat-hw").textContent = "—";
@@ -362,10 +392,65 @@ async function init() {
     }
   });
 
+  document.getElementById("btn-run-audit").addEventListener("click", async () => {
+    if (!invoke) return;
+    const iface = document.getElementById("audit-iface").value || "Wireguard0";
+    const statusEl = document.getElementById("audit-status");
+    statusEl.textContent = "Сверяю маршруты с базой OpenCCK...";
+    try {
+      const rep = await invoke("audit_router_routes", { iface });
+      renderAuditReport(rep);
+      statusEl.textContent = `Проверено ${rep.total_routes} маршрутов на ${rep.interface}.`;
+    } catch (err) {
+      statusEl.textContent = `Ошибка аудита: ${err}`;
+    }
+  });
+
+  document.getElementById("btn-audit-remove-known").addEventListener("click", async () => {
+    if (!invoke || !state.lastAudit) return;
+    const statusEl = document.getElementById("audit-status");
+    statusEl.textContent = "Делаю автобэкап и удаляю только маршруты из базы (свои IP не трогаю)...";
+    try {
+      const rep = await invoke("apply_audit_action", {
+        iface: state.lastAudit.interface,
+        removeCidrs: state.lastAudit.matched_routes,
+        addCidrs: [],
+      });
+      statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+      await refreshLiveRouter();
+      await reloadBackups();
+      const updated = await invoke("audit_router_routes", { iface: state.lastAudit.interface });
+      renderAuditReport(updated);
+    } catch (err) {
+      statusEl.textContent = `Ошибка: ${err}`;
+    }
+  });
+
+  document.getElementById("btn-audit-compress-custom").addEventListener("click", async () => {
+    if (!invoke || !state.lastAudit) return;
+    const statusEl = document.getElementById("audit-status");
+    statusEl.textContent = "Делаю автобэкап и сжимаю только неизвестные IP...";
+    try {
+      const rep = await invoke("apply_audit_action", {
+        iface: state.lastAudit.interface,
+        removeCidrs: state.lastAudit.unmatched_routes,
+        addCidrs: state.lastAudit.unmatched_compressed,
+      });
+      statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+      await refreshLiveRouter();
+      await reloadBackups();
+      const updated = await invoke("audit_router_routes", { iface: state.lastAudit.interface });
+      renderAuditReport(updated);
+    } catch (err) {
+      statusEl.textContent = `Ошибка: ${err}`;
+    }
+  });
+
   document.getElementById("btn-apply-selection").addEventListener("click", async () => {
     if (!invoke) return;
     const mode = document.getElementById("cat-mode").value;
     const iface = document.getElementById("cat-iface").value || "Wireguard0";
+    const cleanKnownFirst = document.getElementById("cat-clean-known").checked;
     const statusEl = document.getElementById("catalog-status");
     statusEl.textContent = "Делаю автобэкап и применяю правила на роутер...";
     try {
@@ -373,6 +458,7 @@ async function init() {
         serviceIds: [...state.enabled],
         mode,
         iface,
+        cleanKnownFirst,
       });
       statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
       await refreshLiveRouter();
