@@ -1,0 +1,10 @@
+[package]
+name = "rtctl-keenetic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rtctl-core = { path = "../core" }
+rtctl-amnezia = { path = "../amnezia" }
+serde = { version = "1", features = ["derive"] }

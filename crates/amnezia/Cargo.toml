@@ -1,0 +1,9 @@
+[package]
+name = "rtctl-amnezia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rtctl-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
