@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
 use rtctl_core::{BackupSnapshot, ChangePlan, DeviceInfo, RouterTier};
-use rtctl_db::RouteGroup;
-use rtctl_keenetic::rci::{RciClient, RouterSnapshot};
+use rtctl_db::{CatalogSnapshot, RouteGroup, ServiceItem};
+use rtctl_keenetic::rci::{ApplyReport, RciClient, RouterSnapshot};
 use serde::Serialize;
 use tauri::{async_runtime::Mutex, Manager, State};
 
@@ -13,6 +14,7 @@ struct AppState {
     client: Mutex<Option<RciClient>>,
     last_model: Mutex<Option<String>>,
     backups: Mutex<Vec<BackupSnapshot>>,
+    full_catalog: Mutex<Option<CatalogSnapshot>>,
 }
 
 #[derive(Serialize)]
@@ -32,19 +34,43 @@ struct OptimizeSummary {
     cidrs: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct SelectionPreview {
+    mode: String,
+    input_count: usize,
+    output_count: usize,
+    chunk_count: usize,
+    trimmed_or_absorbed: usize,
+    budget: usize,
+    over_budget: bool,
+    warnings: Vec<String>,
+    skipped_domain_only: Vec<String>,
+    entries_preview: Vec<String>,
+}
+
 #[tauri::command]
 fn get_catalog() -> Vec<RouteGroup> {
     rtctl_db::builtin_catalog()
 }
 
 #[tauri::command]
+async fn fetch_full_catalog(state: State<'_, AppState>) -> Result<CatalogSnapshot, String> {
+    let snap = rtctl_db::fetch_unified_catalog()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.full_catalog.lock().await = Some(snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
 fn inspect_model(model: String) -> ProfileSummary {
     let tier = rtctl_keenetic::classify_tier(&model);
     let recommendation = match tier {
-        RouterTier::Low => "Слабый CPU/RAM: держите минимум статических маршрутов, включайте агрегацию CIDR и используйте политики доступа.".into(),
-        RouterTier::Mid => "Сбалансированное железо: подходит выборочная маршрутизация по группам с агрегацией подсетей.".into(),
-        RouterTier::High => "Мощная модель: есть запас под крупные списки маршрутов, AmneziaWG и пакеты Entware.".into(),
-    };
+        RouterTier::Low => "Слабый CPU/RAM: держите статических маршрутов до 300. Для KeeneticOS 5.0+ используйте «Маршруты DNS» (разбиваются автоматически по 300 доменов).",
+        RouterTier::Mid => "Сбалансированное железо: подходит выборочная маршрутизация по доменам (5.0+) или сжатым IPv4 CIDR.",
+        RouterTier::High => "Мощная модель: есть запас под крупные списки маршрутов, AmneziaWG и пакеты Entware.",
+    }
+    .into();
     ProfileSummary {
         model,
         tier: format!("{tier:?}"),
@@ -64,7 +90,7 @@ fn plan_amnezia_config(
     let device = DeviceInfo {
         vendor: "Keenetic".into(),
         model,
-        os_version: "4.x".into(),
+        os_version: "5.x".into(),
         tier,
     };
     Ok(rtctl_keenetic::plan_amnezia(&device, &iface, &cfg))
@@ -72,20 +98,261 @@ fn plan_amnezia_config(
 
 #[tauri::command]
 fn optimize_routes(model: String, cidrs: Vec<String>) -> OptimizeSummary {
-    let before = cidrs
-        .iter()
-        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-        .count();
-    let summarized = rtctl_keenetic::summarize_ipv4_cidrs(&cidrs);
+    let rep = rtctl_keenetic::safe_process_ipv4_cidrs(&cidrs);
     let tier = rtctl_keenetic::classify_tier(&model);
     let budget = tier.recommended_route_budget();
     OptimizeSummary {
-        before,
-        after: summarized.len(),
+        before: rep.input_count,
+        after: rep.output_count,
         budget,
-        over_budget: summarized.len() > budget,
-        cidrs: summarized,
+        over_budget: rep.output_count > budget,
+        cidrs: rep.cidrs,
     }
+}
+
+async fn collect_selected_items(
+    state: &State<'_, AppState>,
+    service_ids: &[String],
+) -> Vec<ServiceItem> {
+    let wanted: HashSet<&str> = service_ids.iter().map(|s| s.as_str()).collect();
+    if let Some(cat) = state.full_catalog.lock().await.as_ref() {
+        return cat
+            .services
+            .iter()
+            .filter(|s| wanted.contains(s.id.as_str()))
+            .cloned()
+            .collect();
+    }
+    rtctl_db::builtin_catalog()
+        .into_iter()
+        .filter(|g| wanted.contains(g.id.as_str()))
+        .map(|g| ServiceItem {
+            id: g.id,
+            name: g.name,
+            group: g.category,
+            source: "builtin".into(),
+            has_ip: !g.cidrs.is_empty(),
+            has_domains: !g.domains.is_empty(),
+            cidrs: g.cidrs,
+            domains: g.domains,
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn preview_selection(
+    model: String,
+    service_ids: Vec<String>,
+    mode: String,
+    state: State<'_, AppState>,
+) -> Result<SelectionPreview, String> {
+    let items = collect_selected_items(&state, &service_ids).await;
+    if items.is_empty() {
+        return Err("Выберите хотя бы один сервис или группу".into());
+    }
+
+    let tier = rtctl_keenetic::classify_tier(&model);
+    let budget = tier.recommended_route_budget();
+
+    if mode == "dns" {
+        let mut raw_domains = Vec::new();
+        let mut warnings = Vec::new();
+        let has_telegram = items
+            .iter()
+            .any(|i| i.id.contains("telegram") || i.id == "messengers");
+        if has_telegram {
+            warnings.push(
+                "Telegram часто подключается напрямую по IP без DNS — для него рекомендуется добавить IP-маршруты или политику доступа."
+                    .into(),
+            );
+        }
+        for item in &items {
+            raw_domains.extend(item.domains.clone());
+        }
+        let prep = rtctl_keenetic::prepare_keenetic_dns_domains(&raw_domains, 300);
+        warnings.extend(prep.warnings);
+        let chunk_count = prep.chunks.len();
+        let entries_preview: Vec<String> = prep
+            .chunks
+            .into_iter()
+            .flatten()
+            .take(120)
+            .collect();
+        Ok(SelectionPreview {
+            mode,
+            input_count: prep.input_count,
+            output_count: prep.output_count,
+            chunk_count,
+            trimmed_or_absorbed: prep.absorbed_subdomains,
+            budget,
+            over_budget: false,
+            warnings,
+            skipped_domain_only: Vec::new(),
+            entries_preview,
+        })
+    } else {
+        let mut raw_cidrs = Vec::new();
+        let mut skipped_domain_only = Vec::new();
+        for item in &items {
+            if item.cidrs.is_empty() {
+                skipped_domain_only.push(item.name.clone());
+            } else {
+                raw_cidrs.extend(item.cidrs.clone());
+            }
+        }
+        let rep = rtctl_keenetic::safe_process_ipv4_cidrs(&raw_cidrs);
+        let mut warnings = rep.broad_warnings;
+        if !skipped_domain_only.is_empty() {
+            warnings.push(format!(
+                "Пропущено {} сервисов из v2fly (доступны только в режиме DNS-маршрутов).",
+                skipped_domain_only.len()
+            ));
+        }
+        let over_budget = rep.output_count > budget;
+        if over_budget {
+            warnings.push(format!(
+                "Итоговых IP-маршрутов ({}) больше бюджета {} ({}). Для слабой модели лучше режим DNS-маршрутов.",
+                rep.output_count, model, budget
+            ));
+        }
+        Ok(SelectionPreview {
+            mode,
+            input_count: rep.input_count,
+            output_count: rep.output_count,
+            chunk_count: rep.output_count.div_ceil(1024).max(1),
+            trimmed_or_absorbed: rep.trimmed_or_dropped,
+            budget,
+            over_budget,
+            warnings,
+            skipped_domain_only,
+            entries_preview: rep.cidrs.into_iter().take(120).collect(),
+        })
+    }
+}
+
+async fn auto_backup(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    client: &RciClient,
+) -> Option<String> {
+    let model = state
+        .last_model
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| "Keenetic".into());
+    let snap = client.fetch_backup(&model).await.ok()?;
+    if let Some(dir) = backups_dir(app) {
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!("{}.txt", snap.id));
+        let _ = fs::write(file, &snap.raw_config);
+    }
+    let id = snap.id.clone();
+    state.backups.lock().await.insert(0, snap);
+    Some(id)
+}
+
+#[tauri::command]
+async fn apply_selection_to_router(
+    service_ids: Vec<String>,
+    mode: String,
+    iface: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let items = collect_selected_items(&state, &service_ids).await;
+    if items.is_empty() {
+        return Err("Выберите хотя бы один сервис".into());
+    }
+
+    let backup_id = auto_backup(&app, &state, &client).await;
+
+    let mut report = if mode == "dns" {
+        let domains: Vec<String> = items.into_iter().flat_map(|i| i.domains).collect();
+        client
+            .apply_dns_routes("rtctl", &iface, &domains)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        let cidrs: Vec<String> = items.into_iter().flat_map(|i| i.cidrs).collect();
+        client
+            .apply_cidr_routes(&iface, &cidrs)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    report.backup_id = backup_id;
+    Ok(report)
+}
+
+#[tauri::command]
+async fn compress_router_routes(
+    iface: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let backup_id = auto_backup(&app, &state, &client).await;
+    let mut rep = client
+        .compress_interface_routes(&iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    rep.backup_id = backup_id;
+    Ok(rep)
+}
+
+#[tauri::command]
+async fn clear_router_routes(
+    iface: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let backup_id = auto_backup(&app, &state, &client).await;
+    let mut rep = client
+        .clear_interface_routes(&iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    rep.backup_id = backup_id;
+    Ok(rep)
+}
+
+#[tauri::command]
+async fn apply_amnezia_to_router(
+    iface: String,
+    raw_conf: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let cfg = rtctl_amnezia::parse_conf(&raw_conf).map_err(|e| e.to_string())?;
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let backup_id = auto_backup(&app, &state, &client).await;
+    let mut rep = client
+        .apply_amnezia_wg(&iface, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    rep.backup_id = backup_id;
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -173,12 +440,19 @@ fn main() {
             client: Mutex::new(None),
             last_model: Mutex::new(None),
             backups: Mutex::new(Vec::new()),
+            full_catalog: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_catalog,
+            fetch_full_catalog,
             inspect_model,
             plan_amnezia_config,
             optimize_routes,
+            preview_selection,
+            apply_selection_to_router,
+            compress_router_routes,
+            clear_router_routes,
+            apply_amnezia_to_router,
             connect_keenetic,
             refresh_router,
             disconnect_keenetic,

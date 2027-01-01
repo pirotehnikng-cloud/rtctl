@@ -1,12 +1,14 @@
 const invoke = window.__TAURI__?.core?.invoke;
 
 const state = {
-  catalog: [],
+  items: [],
   enabled: new Set(),
   model: "Keenetic Start (KN-1111)",
   budget: 300,
   connected: false,
   liveSnapshot: null,
+  search: "",
+  category: "all",
 };
 
 function setupTabs() {
@@ -20,58 +22,89 @@ function setupTabs() {
   });
 }
 
-function getSelectedCidrs() {
-  const cidrs = [];
-  for (const g of state.catalog) {
-    if (state.enabled.has(g.id)) {
-      cidrs.push(...g.cidrs);
-    }
+function populateCategoryFilter() {
+  const sel = document.getElementById("cat-filter");
+  const groups = [...new Set(state.items.map((i) => i.group))].sort();
+  sel.innerHTML = `<option value="all">Все категории (${state.items.length})</option>`;
+  for (const g of groups) {
+    const opt = document.createElement("option");
+    opt.value = g;
+    opt.textContent = g;
+    sel.appendChild(opt);
   }
-  return cidrs;
 }
 
 function renderCatalog() {
   const root = document.getElementById("catalog-list");
   root.innerHTML = "";
-  for (const g of state.catalog) {
-    const checked = state.enabled.has(g.id);
+  const q = state.search.trim().toLowerCase();
+
+  const filtered = state.items.filter((item) => {
+    if (state.category !== "all" && item.group !== state.category) return false;
+    if (!q) return true;
+    return (
+      item.name.toLowerCase().includes(q) ||
+      item.id.toLowerCase().includes(q) ||
+      item.group.toLowerCase().includes(q) ||
+      item.domains.some((d) => d.toLowerCase().includes(q))
+    );
+  });
+
+  const maxShown = 120;
+  for (const item of filtered.slice(0, maxShown)) {
+    const checked = state.enabled.has(item.id);
     const el = document.createElement("div");
     el.className = "card group-card";
+    const typeBadge = item.has_ip
+      ? `<span class="pill pill-low">IP (${item.cidrs.length}) + DNS (${item.domains.length})</span>`
+      : `<span class="pill pill-medium">Только DNS (${item.domains.length})</span>`;
+
     el.innerHTML = `
       <div>
         <div class="row-gap">
-          <strong>${g.name}</strong>
-          <span class="pill pill-${g.load_impact}">Нагрузка: ${g.load_impact}</span>
-          <span class="muted small">${g.category}</span>
+          <strong>${item.name}</strong>
+          ${typeBadge}
+          <span class="muted small">${item.group} · ${item.source}</span>
         </div>
-        <p class="muted mt-12">${g.description}</p>
-        <div class="group-meta">
-          <span class="pill pill-demo">${g.cidrs.length} подсетей</span>
-          <span class="pill pill-demo">${g.domains.length} доменов</span>
-        </div>
+        <p class="muted small mt-12">${item.description || item.domains.slice(0, 6).join(", ")}</p>
       </div>
       <label class="row-gap" style="cursor:pointer;">
-        <input type="checkbox" style="width:auto;" ${checked ? "checked" : ""} data-id="${g.id}" />
+        <input type="checkbox" style="width:auto;" ${checked ? "checked" : ""} />
         <span>${checked ? "Вкл" : "Выкл"}</span>
       </label>
     `;
     el.querySelector("input").addEventListener("change", (e) => {
-      if (e.target.checked) state.enabled.add(g.id);
-      else state.enabled.delete(g.id);
+      if (e.target.checked) state.enabled.add(item.id);
+      else state.enabled.delete(item.id);
       renderCatalog();
       updateStats();
     });
     root.appendChild(el);
   }
+
+  if (filtered.length > maxShown) {
+    const note = document.createElement("div");
+    note.className = "muted small";
+    note.textContent = `Показано первых ${maxShown} из ${filtered.length} сервисов — уточните поиск.`;
+    root.appendChild(note);
+  }
 }
 
 function updateStats() {
-  const planned = getSelectedCidrs().length;
-  const activeCount = state.liveSnapshot ? state.liveSnapshot.route_count : planned;
+  const selectedIds = [...state.enabled];
+  let plannedEntries = 0;
+  const mode = document.getElementById("cat-mode").value;
+  for (const item of state.items) {
+    if (state.enabled.has(item.id)) {
+      plannedEntries += mode === "dns" ? item.domains.length : item.cidrs.length;
+    }
+  }
+
+  const activeCount = state.liveSnapshot ? state.liveSnapshot.route_count : plannedEntries;
   document.getElementById("stat-routes").textContent = state.liveSnapshot
-    ? `${state.liveSnapshot.route_count} / +${planned}`
-    : String(planned);
-  document.getElementById("stat-budget").textContent = `Бюджет модели: ${state.budget}`;
+    ? `${state.liveSnapshot.route_count} / +${selectedIds.length} серв.`
+    : `${plannedEntries} (${selectedIds.length} серв.)`;
+  document.getElementById("stat-budget").textContent = `Бюджет статики: ${state.budget}`;
 
   const loadEl = document.getElementById("stat-load");
   if (activeCount > state.budget) {
@@ -83,6 +116,67 @@ function updateStats() {
   } else {
     loadEl.textContent = "В норме";
     loadEl.className = "stat-value ok";
+  }
+
+  document.getElementById("btn-apply-selection").disabled = !state.connected || selectedIds.length === 0;
+}
+
+function renderSuggestions(snap) {
+  const card = document.getElementById("actions-card");
+  const list = document.getElementById("suggestions-list");
+  list.innerHTML = "";
+  if (!snap.suggestions.length) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+
+  for (const s of snap.suggestions) {
+    const row = document.createElement("div");
+    row.className = "card group-card";
+    const sevClass = s.severity === "high" ? "pill-high" : "pill-medium";
+    const btnLabel = s.action_kind === "compress_routes"
+      ? `Сжать (${s.before_count} → ${s.after_count})`
+      : `Очистить статику ${s.target_interface || ""}`;
+
+    row.innerHTML = `
+      <div>
+        <div class="row-gap">
+          <strong>${s.title}</strong>
+          <span class="pill ${sevClass}">${s.severity === "high" ? "Важно" : "Совет"}</span>
+        </div>
+        <p class="muted mt-12">${s.description}</p>
+      </div>
+      <button class="btn btn-primary">${btnLabel}</button>
+    `;
+    row.querySelector("button").addEventListener("click", async () => {
+      const statusEl = document.getElementById("action-status");
+      statusEl.textContent = "Создаю автобэкап и применяю изменения на роутер...";
+      try {
+        const cmd = s.action_kind === "compress_routes" ? "compress_router_routes" : "clear_router_routes";
+        const rep = await invoke(cmd, { iface: s.target_interface || "Wireguard0" });
+        statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+        await refreshLiveRouter();
+        await reloadBackups();
+      } catch (err) {
+        statusEl.textContent = `Ошибка: ${err}`;
+      }
+    });
+    list.appendChild(row);
+  }
+}
+
+function populateInterfaces(snap) {
+  const sel = document.getElementById("cat-iface");
+  const vpns = snap.interfaces.filter((i) => i.is_vpn);
+  const items = vpns.length ? vpns : snap.interfaces;
+  if (!items.length) return;
+  sel.innerHTML = "";
+  for (const iface of items) {
+    const opt = document.createElement("option");
+    opt.value = iface.id;
+    opt.textContent = `${iface.id} (${iface.up ? "up" : "down"})`;
+    sel.appendChild(opt);
   }
 }
 
@@ -105,9 +199,19 @@ function applyLiveSnapshot(snap) {
   hwEl.textContent = `${cpu} / ${ram}`;
   hwEl.className = (snap.cpu_load_pct ?? 0) >= 80 ? "stat-value danger" : "stat-value ok";
   document.getElementById("stat-hw-sub").textContent = `KeeneticOS ${snap.device.os_version}`;
+  document.getElementById("stat-os-badge").textContent = snap.supports_dns_routing
+    ? "Доступны DNS-маршруты 5.x"
+    : "Только статические IP";
+
+  if (snap.supports_dns_routing) {
+    document.getElementById("cat-mode").value = "dns";
+  }
 
   const diagList = document.getElementById("diagnostics-list");
   diagList.innerHTML = snap.diagnostics.map((d) => `<li>${d}</li>`).join("");
+
+  renderSuggestions(snap);
+  populateInterfaces(snap);
 
   const routesCard = document.getElementById("live-routes-card");
   const routesBody = document.getElementById("live-routes-body");
@@ -131,6 +235,7 @@ function clearLiveSnapshot() {
   document.getElementById("btn-refresh-live").classList.add("hidden");
   document.getElementById("btn-disconnect").classList.add("hidden");
   document.getElementById("btn-backup-now").classList.add("hidden");
+  document.getElementById("actions-card").classList.add("hidden");
   document.getElementById("live-routes-card").classList.add("hidden");
   document.getElementById("diagnostics-list").innerHTML = "";
   document.getElementById("stat-hw").textContent = "—";
@@ -138,6 +243,18 @@ function clearLiveSnapshot() {
   document.getElementById("stat-hw-sub").textContent = "Подключите роутер во вкладке ниже";
   state.model = document.getElementById("model-select").value;
   refreshModelProfile();
+}
+
+async function refreshLiveRouter() {
+  if (!invoke || !state.connected) return;
+  const snap = await invoke("refresh_router");
+  applyLiveSnapshot(snap);
+}
+
+async function reloadBackups() {
+  if (!invoke) return;
+  const items = await invoke("list_backups");
+  renderBackups(items);
 }
 
 async function refreshModelProfile() {
@@ -183,22 +300,86 @@ function renderBackups(items) {
 async function init() {
   setupTabs();
 
-  const modelSelect = document.getElementById("model-select");
-  modelSelect.addEventListener("change", async () => {
+  document.getElementById("model-select").addEventListener("change", async (e) => {
     if (!state.connected) {
-      state.model = modelSelect.value;
+      state.model = e.target.value;
       await refreshModelProfile();
     }
   });
 
-  document.getElementById("btn-optimize-selected").addEventListener("click", async () => {
+  document.getElementById("cat-search").addEventListener("input", (e) => {
+    state.search = e.target.value;
+    renderCatalog();
+  });
+
+  document.getElementById("cat-filter").addEventListener("change", (e) => {
+    state.category = e.target.value;
+    renderCatalog();
+  });
+
+  document.getElementById("cat-mode").addEventListener("change", updateStats);
+
+  document.getElementById("btn-load-full-catalog").addEventListener("click", async () => {
     if (!invoke) return;
-    const cidrs = getSelectedCidrs();
-    const res = await invoke("optimize_routes", { model: state.model, cidrs });
-    document.getElementById("optimize-result").classList.remove("hidden");
-    document.getElementById("optimize-summary").textContent =
-      `Маршрутов: ${res.before} → ${res.after} (бюджет модели: ${res.budget}).`;
-    document.getElementById("optimize-output").textContent = res.cidrs.join("\n") || "Нет выбранных маршрутов.";
+    const statusEl = document.getElementById("catalog-status");
+    statusEl.textContent = "Загружаю OpenCCK + v2fly (~800 КБ)...";
+    try {
+      const snap = await invoke("fetch_full_catalog");
+      state.items = snap.services.map((s) => ({ ...s, description: "" }));
+      state.enabled.clear();
+      populateCategoryFilter();
+      renderCatalog();
+      updateStats();
+      statusEl.textContent = `Загружено ${snap.total_services} сервисов (OpenCCK IP+DNS: ${snap.iplist_count}, v2fly DNS: ${snap.v2fly_count}).`;
+    } catch (err) {
+      statusEl.textContent = `Ошибка загрузки базы: ${err}`;
+    }
+  });
+
+  document.getElementById("btn-preview-selection").addEventListener("click", async () => {
+    if (!invoke) return;
+    const mode = document.getElementById("cat-mode").value;
+    const card = document.getElementById("preview-card");
+    const title = document.getElementById("preview-title");
+    const warns = document.getElementById("preview-warnings");
+    const out = document.getElementById("preview-output");
+    card.classList.remove("hidden");
+    try {
+      const rep = await invoke("preview_selection", {
+        model: state.model,
+        serviceIds: [...state.enabled],
+        mode,
+      });
+      title.textContent = mode === "dns"
+        ? `DNS-список: ${rep.output_count} доменов (разбито на ${rep.chunk_count} групп по ≤300, поглощено поддоменов: ${rep.trimmed_or_absorbed})`
+        : `Безопасные IPv4 CIDR: ${rep.input_count} → ${rep.output_count} (бюджет модели: ${rep.budget})`;
+      warns.innerHTML = rep.warnings.map((w) => `<div>⚠ ${w}</div>`).join("");
+      out.textContent = rep.entries_preview.join("\n");
+    } catch (err) {
+      title.textContent = "Ошибка предпросмотра";
+      warns.textContent = String(err);
+      out.textContent = "";
+    }
+  });
+
+  document.getElementById("btn-apply-selection").addEventListener("click", async () => {
+    if (!invoke) return;
+    const mode = document.getElementById("cat-mode").value;
+    const iface = document.getElementById("cat-iface").value || "Wireguard0";
+    const statusEl = document.getElementById("catalog-status");
+    statusEl.textContent = "Делаю автобэкап и применяю правила на роутер...";
+    try {
+      const rep = await invoke("apply_selection_to_router", {
+        serviceIds: [...state.enabled],
+        mode,
+        iface,
+      });
+      statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+      await refreshLiveRouter();
+      await reloadBackups();
+    } catch (err) {
+      statusEl.textContent = `Ошибка применения: ${err}`;
+    }
   });
 
   document.getElementById("btn-plan-awg").addEventListener("click", async () => {
@@ -225,6 +406,22 @@ async function init() {
     }
   });
 
+  document.getElementById("btn-apply-awg").addEventListener("click", async () => {
+    if (!invoke) return;
+    const iface = document.getElementById("awg-iface").value.trim() || "Wireguard0";
+    const rawConf = document.getElementById("awg-input").value;
+    const statusEl = document.getElementById("awg-status");
+    statusEl.textContent = "Создаю автобэкап и устанавливаю AmneziaWG...";
+    try {
+      const rep = await invoke("apply_amnezia_to_router", { iface, rawConf });
+      statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+      await refreshLiveRouter();
+      await reloadBackups();
+    } catch (err) {
+      statusEl.textContent = `Ошибка установки: ${err}`;
+    }
+  });
+
   document.getElementById("btn-connect").addEventListener("click", async () => {
     if (!invoke) return;
     const host = document.getElementById("rci-host").value.trim();
@@ -234,7 +431,7 @@ async function init() {
     statusEl.textContent = "Подключение...";
     try {
       const snap = await invoke("connect_keenetic", { host, login, password });
-      statusEl.textContent = `Подключён к ${snap.device.model}`;
+      statusEl.textContent = `Подключён к ${snap.device.model} (KeeneticOS ${snap.device.os_version})`;
       applyLiveSnapshot(snap);
     } catch (err) {
       statusEl.textContent = `Ошибка: ${err}`;
@@ -242,12 +439,10 @@ async function init() {
   });
 
   document.getElementById("btn-refresh-live").addEventListener("click", async () => {
-    if (!invoke) return;
     try {
-      const snap = await invoke("refresh_router");
-      applyLiveSnapshot(snap);
+      await refreshLiveRouter();
     } catch (err) {
-      document.getElementById("connect-status").textContent = `Ошибка: ${err}`;
+      document.getElementById("action-status").textContent = `Ошибка: ${err}`;
     }
   });
 
@@ -264,8 +459,7 @@ async function init() {
     statusEl.textContent = "Снимаю бэкап...";
     try {
       await invoke("create_backup");
-      const items = await invoke("list_backups");
-      renderBackups(items);
+      await reloadBackups();
       statusEl.textContent = "Бэкап сохранён";
     } catch (err) {
       statusEl.textContent = `Ошибка бэкапа: ${err}`;
@@ -273,10 +467,22 @@ async function init() {
   });
 
   if (invoke) {
-    state.catalog = await invoke("get_catalog");
-    for (const g of state.catalog) {
+    const groups = await invoke("get_catalog");
+    state.items = groups.map((g) => ({
+      id: g.id,
+      name: g.name,
+      group: g.category,
+      source: "builtin",
+      has_ip: g.cidrs.length > 0,
+      has_domains: g.domains.length > 0,
+      cidrs: g.cidrs,
+      domains: g.domains,
+      description: g.description,
+    }));
+    for (const g of groups) {
       if (g.default_enabled) state.enabled.add(g.id);
     }
+    populateCategoryFilter();
     renderCatalog();
     await refreshModelProfile();
   }

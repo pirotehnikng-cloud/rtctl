@@ -1,16 +1,42 @@
 pub mod rci;
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use rtctl_amnezia::AmneziaConfig;
 use rtctl_core::{ChangePlan, DeviceInfo, RouterTier};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafeIpReport {
+    pub input_count: usize,
+    pub output_count: usize,
+    pub trimmed_or_dropped: usize,
+    pub broad_warnings: Vec<String>,
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainPrepReport {
+    pub input_count: usize,
+    pub output_count: usize,
+    pub absorbed_subdomains: usize,
+    pub warnings: Vec<String>,
+    pub chunks: Vec<Vec<String>>,
+}
 
 /// Classifies a Keenetic model name into a rough hardware performance tier.
 pub fn classify_tier(model: &str) -> RouterTier {
     let m = model.to_ascii_lowercase();
-    if ["start", "lite", "city", "air", "4g", "omni"].iter().any(|k| m.contains(k)) {
+    if ["start", "lite", "city", "air", "4g", "omni"]
+        .iter()
+        .any(|k| m.contains(k))
+    {
         RouterTier::Low
-    } else if ["ultra", "titan", "peak", "giga", "hero", "skipper"].iter().any(|k| m.contains(k)) {
+    } else if ["ultra", "titan", "peak", "giga", "hero", "skipper"]
+        .iter()
+        .any(|k| m.contains(k))
+    {
         RouterTier::High
     } else {
         RouterTier::Mid
@@ -24,7 +50,7 @@ pub fn plan_amnezia(device: &DeviceInfo, iface_name: &str, cfg: &AmneziaConfig) 
 
     if device.tier == RouterTier::Low {
         warnings.push(format!(
-            "{} is a Low-tier model: keep static routes under {} entries and prefer access policies.",
+            "{} — модель класса Low: держите статических маршрутов меньше {} и по возможности используйте DNS-маршрутизацию.",
             device.model,
             device.tier.recommended_route_budget()
         ));
@@ -59,23 +85,160 @@ pub fn plan_amnezia(device: &DeviceInfo, iface_name: &str, cfg: &AmneziaConfig) 
     commands.push("exit".into());
 
     ChangePlan {
-        description: format!("Configure {iface_name} on {} ({:?} tier)", device.model, device.tier),
+        description: format!("Настройка {iface_name} на {} ({:?})", device.model, device.tier),
         commands,
         warnings,
     }
 }
 
-/// Aggregates overlapping or adjacent IPv4 CIDRs to reduce route count on low-end routers.
-pub fn summarize_ipv4_cidrs(inputs: &[String]) -> Vec<String> {
-    let mut ranges: Vec<(u32, u32)> = inputs
-        .iter()
-        .filter_map(|s| parse_cidr_range(s))
-        .collect();
+/// Safely processes IPv4 CIDRs: removes reserved/private/CGNAT overlaps via subtraction,
+/// merges overlapping and adjacent ranges losslessly, and flags broad (< /8) prefixes.
+pub fn safe_process_ipv4_cidrs(inputs: &[String]) -> SafeIpReport {
+    let mut raw_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut input_count = 0usize;
 
+    for s in inputs {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        input_count += 1;
+        if let Some(r) = parse_cidr_range(trimmed) {
+            raw_ranges.push(r);
+        }
+    }
+
+    let merged_raw = merge_ranges(raw_ranges);
+    let reserved = reserved_ipv4_ranges();
+    let cleaned = subtract_many(&merged_raw, &reserved);
+    let cidrs = ranges_to_cidrs(&cleaned);
+
+    let mut broad_warnings = Vec::new();
+    for cidr in &cidrs {
+        if let Some((_, p)) = cidr.split_once('/') {
+            if let Ok(prefix) = p.parse::<u32>() {
+                if prefix < 8 {
+                    broad_warnings.push(format!(
+                        "Широкая подсеть {cidr} (меньше /8) — проверьте, не заденет ли лишний трафик."
+                    ));
+                }
+            }
+        }
+    }
+
+    let output_count = cidrs.len();
+    SafeIpReport {
+        input_count,
+        output_count,
+        trimmed_or_dropped: input_count.saturating_sub(output_count),
+        broad_warnings,
+        cidrs,
+    }
+}
+
+/// Aggregates overlapping or adjacent IPv4 CIDRs (lossless).
+pub fn summarize_ipv4_cidrs(inputs: &[String]) -> Vec<String> {
+    let ranges: Vec<(u32, u32)> = inputs.iter().filter_map(|s| parse_cidr_range(s)).collect();
+    let merged = merge_ranges(ranges);
+    ranges_to_cidrs(&merged)
+}
+
+/// Normalizes domains for KeeneticOS 5.0+ DNS Routes, absorbs redundant subdomains,
+/// emits warnings for shared CDNs, and splits into chunks of `chunk_size` (300 max per Keenetic list).
+pub fn prepare_keenetic_dns_domains(inputs: &[String], chunk_size: usize) -> DomainPrepReport {
+    let chunk_size = chunk_size.max(1);
+    let mut normalized = BTreeSet::new();
+    let mut input_count = 0usize;
+
+    for raw in inputs {
+        let s = raw
+            .trim()
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if s.is_empty() || !s.contains('.') || s.contains(' ') || s.contains('/') {
+            continue;
+        }
+        input_count += 1;
+        normalized.insert(s);
+    }
+
+    // Absorb subdomains when a parent domain is already present (Keenetic matches subdomains automatically).
+    let mut kept: Vec<String> = Vec::with_capacity(normalized.len());
+    for dom in &normalized {
+        let has_parent = parent_domains(dom).any(|p| normalized.contains(&p));
+        if !has_parent {
+            kept.push(dom.clone());
+        }
+    }
+    let absorbed_subdomains = normalized.len().saturating_sub(kept.len());
+
+    const SHARED_CDNS: &[&str] = &[
+        "amazonaws.com",
+        "googleapis.com",
+        "akamai.net",
+        "akamaized.net",
+        "cloudflare.com",
+        "githubusercontent.com",
+        "google.com",
+    ];
+    let mut warnings = Vec::new();
+    let matched_cdns: Vec<&str> = SHARED_CDNS
+        .iter()
+        .copied()
+        .filter(|cdn| kept.iter().any(|d| d == cdn || d.ends_with(&format!(".{cdn}"))))
+        .collect();
+    if !matched_cdns.is_empty() {
+        warnings.push(format!(
+            "В список попали общие облачные/CDN-домены ({}): через VPN могут пойти и сторонние сервисы.",
+            matched_cdns.join(", ")
+        ));
+    }
+
+    let chunks = kept.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    DomainPrepReport {
+        input_count,
+        output_count: kept.len(),
+        absorbed_subdomains,
+        warnings,
+        chunks,
+    }
+}
+
+fn parent_domains(dom: &str) -> impl Iterator<Item = String> + '_ {
+    dom.match_indices('.').map(|(idx, _)| dom[idx + 1..].to_string())
+}
+
+fn reserved_ipv4_ranges() -> Vec<(u32, u32)> {
+    const RESERVED: &[&str] = &[
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    ];
+    merge_ranges(
+        RESERVED
+            .iter()
+            .filter_map(|s| parse_cidr_range(s))
+            .collect(),
+    )
+}
+
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     if ranges.is_empty() {
         return Vec::new();
     }
-
     ranges.sort_unstable();
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -89,9 +252,33 @@ pub fn summarize_ipv4_cidrs(inputs: &[String]) -> Vec<String> {
         }
         merged.push((start, end));
     }
+    merged
+}
 
+fn subtract_many(sources: &[(u32, u32)], excludes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut current = sources.to_vec();
+    for &(ex_start, ex_end) in excludes {
+        let mut next = Vec::with_capacity(current.len());
+        for (s, e) in current {
+            if ex_end < s || ex_start > e {
+                next.push((s, e));
+                continue;
+            }
+            if ex_start > s {
+                next.push((s, ex_start - 1));
+            }
+            if ex_end < e {
+                next.push((ex_end + 1, e));
+            }
+        }
+        current = next;
+    }
+    merge_ranges(current)
+}
+
+fn ranges_to_cidrs(merged: &[(u32, u32)]) -> Vec<String> {
     let mut out = Vec::new();
-    for (mut start, end) in merged {
+    for &(mut start, end) in merged {
         while start <= end {
             let max_align = if start == 0 { 32 } else { start.trailing_zeros() };
             let remaining = (end - start) as u64 + 1;
@@ -127,7 +314,11 @@ fn parse_cidr_range(s: &str) -> Option<(u32, u32)> {
         return None;
     }
     let ip: u32 = ip_str.parse::<Ipv4Addr>().ok()?.into();
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     let start = ip & mask;
     let end = start | !mask;
     Some((start, end))
@@ -145,10 +336,31 @@ mod tests {
 
     #[test]
     fn summarizes_adjacent_ipv4_cidrs() {
-        let input = vec![
-            "192.0.2.0/25".to_string(),
-            "192.0.2.128/25".to_string(),
-        ];
+        let input = vec!["192.0.2.0/25".to_string(), "192.0.2.128/25".to_string()];
         assert_eq!(summarize_ipv4_cidrs(&input), vec!["192.0.2.0/24"]);
+    }
+
+    #[test]
+    fn safe_process_carves_out_loopback_and_private() {
+        let input = vec![
+            "126.0.0.0/7".to_string(),
+            "192.168.1.0/24".to_string(),
+            "100.64.0.0/10".to_string(),
+        ];
+        let rep = safe_process_ipv4_cidrs(&input);
+        assert_eq!(rep.cidrs, vec!["126.0.0.0/8"]);
+    }
+
+    #[test]
+    fn prepares_and_chunks_dns_domains() {
+        let input = vec![
+            "*.discord.com".to_string(),
+            "cdn.discord.com".to_string(),
+            "youtube.com".to_string(),
+        ];
+        let rep = prepare_keenetic_dns_domains(&input, 2);
+        assert_eq!(rep.output_count, 2);
+        assert_eq!(rep.absorbed_subdomains, 1);
+        assert_eq!(rep.chunks.len(), 1);
     }
 }

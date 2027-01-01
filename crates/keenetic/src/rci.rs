@@ -1,13 +1,18 @@
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::{Digest as _, Md5};
 use reqwest::{Client, StatusCode};
-use rtctl_core::{BackupSnapshot, DeviceInfo, RtError};
+use rtctl_amnezia::AmneziaConfig;
+use rtctl_core::{BackupSnapshot, DeviceInfo, RouterTier, RtError};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::classify_tier;
+use crate::{
+    classify_tier, prepare_keenetic_dns_domains, safe_process_ipv4_cidrs, summarize_ipv4_cidrs,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteEntry {
@@ -18,14 +23,63 @@ pub struct RouteEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceInfo {
+    pub id: String,
+    pub kind: String,
+    pub up: bool,
+    pub is_vpn: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceRouteStats {
+    pub interface: String,
+    pub static_count: usize,
+    pub compressed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionSuggestion {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub severity: String,
+    pub action_kind: String,
+    pub target_interface: Option<String>,
+    pub before_count: Option<usize>,
+    pub after_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub summary: String,
+    pub applied_items: usize,
+    pub backup_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterSnapshot {
     pub device: DeviceInfo,
+    pub supports_dns_routing: bool,
     pub cpu_load_pct: Option<u64>,
     pub memory_used_pct: Option<u64>,
     pub uptime_sec: Option<u64>,
     pub route_count: usize,
+    pub static_route_count: usize,
+    pub interfaces: Vec<InterfaceInfo>,
+    pub interface_route_stats: Vec<InterfaceRouteStats>,
+    pub suggestions: Vec<ActionSuggestion>,
     pub routes_preview: Vec<RouteEntry>,
     pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StaticRouteRecord {
+    network: Option<String>,
+    mask: Option<String>,
+    host: Option<String>,
+    gateway: Option<String>,
+    interface: String,
+    cidr: Option<String>,
 }
 
 #[derive(Clone)]
@@ -41,7 +95,7 @@ impl RciClient {
         let http = Client::builder()
             .cookie_store(true)
             .danger_accept_invalid_certs(true)
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| RtError::Connection(format!("http client init failed: {e}")))?;
 
@@ -61,7 +115,7 @@ impl RciClient {
             let hashed = compute_ndm_password(login, &realm, password, &challenge);
             let auth_resp = http
                 .post(&auth_url)
-                .json(&serde_json::json!({
+                .json(&json!({
                     "login": login,
                     "password": hashed,
                 }))
@@ -85,21 +139,24 @@ impl RciClient {
         Ok(Self { base_url, http })
     }
 
-    /// Queries `/rci/show/version`, `/rci/show/system`, and `/rci/show/ip/route`.
+    /// Queries router telemetry, interfaces, active routes, static routes, and builds actionable suggestions.
     pub async fn fetch_snapshot(&self) -> Result<RouterSnapshot, RtError> {
         let version = self.get_json("/rci/show/version").await?;
         let system = self.get_json("/rci/show/system").await.unwrap_or(Value::Null);
         let routes_val = self.get_json("/rci/show/ip/route").await.unwrap_or(Value::Null);
+        let static_val = self.get_json("/rci/ip/route").await.unwrap_or(Value::Null);
+        let ifaces_val = self.get_json("/rci/show/interface").await.unwrap_or(Value::Null);
 
         let model = pick_str(&version, &["device", "model", "description"])
             .unwrap_or_else(|| "Keenetic".to_string());
         let os_version = pick_str(&version, &["title", "release", "ndw"])
             .unwrap_or_else(|| "unknown".to_string());
         let tier = classify_tier(&model);
+        let supports_dns_routing = os_version.trim_start().starts_with("5.");
         let device = DeviceInfo {
             vendor: "Keenetic".into(),
             model: model.clone(),
-            os_version,
+            os_version: os_version.clone(),
             tier,
         };
 
@@ -111,17 +168,110 @@ impl RciClient {
 
         let routes = parse_routes(&routes_val);
         let route_count = routes.len();
+        let static_records = parse_static_routes(&static_val);
+        let static_route_count = static_records.len();
+        let interfaces = parse_interfaces(&ifaces_val);
+
+        let mut by_iface: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for rec in &static_records {
+            if let Some(cidr) = &rec.cidr {
+                by_iface
+                    .entry(rec.interface.clone())
+                    .or_default()
+                    .push(cidr.clone());
+            }
+        }
+
+        // Fallback: if `/rci/ip/route` returned empty (some firmware builds), group non-default routes from `/rci/show/ip/route`.
+        if by_iface.is_empty() {
+            for r in &routes {
+                if r.destination != "0.0.0.0/0" && !r.interface.starts_with("FastEthernet") && !r.interface.starts_with("Bridge") {
+                    by_iface
+                        .entry(r.interface.clone())
+                        .or_default()
+                        .push(r.destination.clone());
+                }
+            }
+        }
+
+        let mut interface_route_stats = Vec::new();
+        let mut suggestions = Vec::new();
         let budget = tier.recommended_route_budget();
+
+        for (iface, cidrs) in &by_iface {
+            let safe_rep = safe_process_ipv4_cidrs(cidrs);
+            let current_count = cidrs.len();
+            let compressed_count = safe_rep.output_count;
+            interface_route_stats.push(InterfaceRouteStats {
+                interface: iface.clone(),
+                static_count: current_count,
+                compressed_count,
+            });
+
+            if current_count > compressed_count && current_count > 30 {
+                suggestions.push(ActionSuggestion {
+                    id: format!("compress-{iface}"),
+                    title: format!("Сжать маршруты на {iface} ({current_count} → {compressed_count})"),
+                    description: format!(
+                        "Обнаружены пересекающиеся или соседние подсети на {iface}. Сжатие уменьшит таблицу маршрутов на {} записей без потери охвата.",
+                        current_count.saturating_sub(compressed_count)
+                    ),
+                    severity: if current_count > budget { "high" } else { "medium" }.into(),
+                    action_kind: "compress_routes".into(),
+                    target_interface: Some(iface.clone()),
+                    before_count: Some(current_count),
+                    after_count: Some(compressed_count),
+                });
+            }
+
+            if current_count > budget {
+                if supports_dns_routing {
+                    suggestions.push(ActionSuggestion {
+                        id: format!("dns-mode-{iface}"),
+                        title: format!("Перейти на DNS-маршрутизацию (KeeneticOS {os_version})"),
+                        description: format!(
+                            "У вас KeeneticOS {os_version} и {current_count} статических маршрутов на {iface} (бюджет {model}: {budget}). Очистите статику и выберите нужные сервисы из OpenCCK в режиме «Домены (DNS)» — это резко снизит нагрузку на RAM."
+                        ),
+                        severity: "high".into(),
+                        action_kind: "clear_routes".into(),
+                        target_interface: Some(iface.clone()),
+                        before_count: Some(current_count),
+                        after_count: Some(0),
+                    });
+                } else {
+                    suggestions.push(ActionSuggestion {
+                        id: format!("trim-{iface}"),
+                        title: format!("Очистить лишние маршруты на {iface}"),
+                        description: format!(
+                            "На {iface} сейчас {current_count} маршрутов при бюджете {budget} для {model}. Можно очистить старые правила и загрузить только нужные группы из OpenCCK."
+                        ),
+                        severity: "high".into(),
+                        action_kind: "clear_routes".into(),
+                        target_interface: Some(iface.clone()),
+                        before_count: Some(current_count),
+                        after_count: Some(0),
+                    });
+                }
+            }
+        }
 
         let mut diagnostics = Vec::new();
         if route_count > budget {
             diagnostics.push(format!(
-                "В таблице маршрутизации {route_count} записей при бюджете {budget} для {model}. Рекомендуется сократить список или агрегировать подсети."
+                "В таблице маршрутизации {route_count} записей (статических: {static_route_count}) при бюджете {budget} для {model}."
             ));
         } else {
             diagnostics.push(format!(
                 "Число маршрутов ({route_count}) в пределах бюджета ({budget}) для {model}."
             ));
+        }
+
+        if let Some(ram) = memory_used_pct {
+            if ram >= 70 && tier == RouterTier::Low {
+                diagnostics.push(format!(
+                    "Память (RAM) занята на {ram}%. На {model} это часто вызвано большими списками статических IP-маршрутов."
+                ));
+            }
         }
 
         if let Some(cpu) = cpu_load_pct {
@@ -134,10 +284,15 @@ impl RciClient {
 
         Ok(RouterSnapshot {
             device,
+            supports_dns_routing,
             cpu_load_pct,
             memory_used_pct,
             uptime_sec,
             route_count,
+            static_route_count,
+            interfaces,
+            interface_route_stats,
+            suggestions,
             routes_preview: routes.into_iter().take(100).collect(),
             diagnostics,
         })
@@ -171,6 +326,217 @@ impl RciClient {
         })
     }
 
+    /// Compresses all configured static IPv4 routes on `iface` via CIDR summarization.
+    pub async fn compress_interface_routes(&self, iface: &str) -> Result<ApplyReport, RtError> {
+        let static_val = self.get_json("/rci/ip/route").await?;
+        let records: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+            .into_iter()
+            .filter(|r| r.interface.eq_ignore_ascii_case(iface))
+            .collect();
+
+        if records.is_empty() {
+            return Err(RtError::Config(format!(
+                "В /rci/ip/route не найдено статических маршрутов для {iface}"
+            )));
+        }
+
+        let cidrs: Vec<String> = records.iter().filter_map(|r| r.cidr.clone()).collect();
+        let before = cidrs.len();
+        let safe_rep = safe_process_ipv4_cidrs(&cidrs);
+        let summarized = safe_rep.cidrs;
+        let after = summarized.len();
+
+        let mut ops = Vec::with_capacity(records.len() + summarized.len() + 1);
+        for rec in &records {
+            ops.push(build_route_op(rec, true));
+        }
+        for cidr in &summarized {
+            if let Some(op) = build_cidr_add_op(cidr, iface) {
+                ops.push(op);
+            }
+        }
+        ops.push(json!({"system": {"configuration": {"save": {}}}}));
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!("Маршруты на {iface} сжаты: {before} → {after}"),
+            applied_items: after,
+            backup_id: None,
+        })
+    }
+
+    /// Deletes all configured static IPv4 routes on `iface`.
+    pub async fn clear_interface_routes(&self, iface: &str) -> Result<ApplyReport, RtError> {
+        let static_val = self.get_json("/rci/ip/route").await?;
+        let records: Vec<StaticRouteRecord> = parse_static_routes(&static_val)
+            .into_iter()
+            .filter(|r| r.interface.eq_ignore_ascii_case(iface))
+            .collect();
+
+        if records.is_empty() {
+            return Ok(ApplyReport {
+                summary: format!("На {iface} нет статических маршрутов для очистки"),
+                applied_items: 0,
+                backup_id: None,
+            });
+        }
+
+        let count = records.len();
+        let mut ops: Vec<Value> = records.iter().map(|r| build_route_op(r, true)).collect();
+        ops.push(json!({"system": {"configuration": {"save": {}}}}));
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!("Удалено {count} статических маршрутов с {iface}"),
+            applied_items: count,
+            backup_id: None,
+        })
+    }
+
+    /// Adds safely filtered and summarized IPv4 CIDR static routes onto `iface`.
+    pub async fn apply_cidr_routes(
+        &self,
+        iface: &str,
+        cidrs: &[String],
+    ) -> Result<ApplyReport, RtError> {
+        let safe_rep = safe_process_ipv4_cidrs(cidrs);
+        let summarized = safe_rep.cidrs;
+        let mut ops = Vec::with_capacity(summarized.len() + 1);
+        for cidr in &summarized {
+            if let Some(op) = build_cidr_add_op(cidr, iface) {
+                ops.push(op);
+            }
+        }
+        let applied = ops.len();
+        if applied == 0 {
+            return Err(RtError::Config("Нет валидных публичных IPv4 CIDR для применения".into()));
+        }
+        ops.push(json!({"system": {"configuration": {"save": {}}}}));
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!("Добавлено {applied} безопасных сжатых IPv4-маршрутов на {iface}"),
+            applied_items: applied,
+            backup_id: None,
+        })
+    }
+
+    /// Applies domain-based DNS routing (KeeneticOS 5.0+) split into 300-domain chunks (`object-group fqdn`).
+    pub async fn apply_dns_routes(
+        &self,
+        group_prefix: &str,
+        iface: &str,
+        domains: &[String],
+    ) -> Result<ApplyReport, RtError> {
+        let prep = prepare_keenetic_dns_domains(domains, 300);
+        if prep.chunks.is_empty() {
+            return Err(RtError::Config("Список доменов пуст".into()));
+        }
+
+        let mut cmds = Vec::new();
+        // Clean previous chunked groups (up to 16)
+        for idx in 1..=16 {
+            let name = format!("{group_prefix}-{idx}");
+            cmds.push(format!("no dns-proxy route object-group {name}"));
+            cmds.push(format!("no object-group fqdn {name}"));
+        }
+
+        for (i, chunk) in prep.chunks.iter().enumerate() {
+            let name = format!("{group_prefix}-{}", i + 1);
+            for dom in chunk {
+                cmds.push(format!("object-group fqdn {name} include {dom}"));
+            }
+            cmds.push(format!("dns-proxy route object-group {name} {iface} auto"));
+        }
+        cmds.push("system configuration save".to_string());
+
+        let ops: Vec<Value> = cmds.into_iter().map(|c| json!({"parse": c})).collect();
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!(
+                "Настроена DNS-маршрутизация: {} доменов в {} списк(а/ов) → {iface}",
+                prep.output_count,
+                prep.chunks.len()
+            ),
+            applied_items: prep.output_count,
+            backup_id: None,
+        })
+    }
+
+    /// Configures a WireGuard / AmneziaWG interface directly via Keenetic RCI CLI parser.
+    pub async fn apply_amnezia_wg(
+        &self,
+        iface: &str,
+        cfg: &AmneziaConfig,
+    ) -> Result<ApplyReport, RtError> {
+        let mut cmds = vec![
+            format!("interface {iface}"),
+            format!("interface {iface} wireguard private-key {}", cfg.private_key),
+        ];
+        if let Some(mtu) = cfg.mtu {
+            cmds.push(format!("interface {iface} ip mtu {mtu}"));
+        }
+        if cfg.asc.is_present() {
+            cmds.push(format!(
+                "interface {iface} wireguard asc {} {} {} {} {} {} {} {} {}",
+                cfg.asc.jc.unwrap_or(0),
+                cfg.asc.jmin.unwrap_or(0),
+                cfg.asc.jmax.unwrap_or(0),
+                cfg.asc.s1.unwrap_or(0),
+                cfg.asc.s2.unwrap_or(0),
+                cfg.asc.h1.unwrap_or(0),
+                cfg.asc.h2.unwrap_or(0),
+                cfg.asc.h3.unwrap_or(0),
+                cfg.asc.h4.unwrap_or(0),
+            ));
+        }
+        cmds.push(format!("interface {iface} wireguard peer {}", cfg.public_key));
+        cmds.push(format!(
+            "interface {iface} wireguard peer {} endpoint {}",
+            cfg.public_key, cfg.endpoint
+        ));
+        if let Some(ka) = cfg.persistent_keepalive {
+            cmds.push(format!(
+                "interface {iface} wireguard peer {} keepalive-interval {ka}",
+                cfg.public_key
+            ));
+        }
+        cmds.push(format!("interface {iface} up"));
+        cmds.push("system configuration save".into());
+
+        let count = cmds.len();
+        let ops: Vec<Value> = cmds.into_iter().map(|c| json!({"parse": c})).collect();
+        self.post_rci_batched(&ops).await?;
+
+        Ok(ApplyReport {
+            summary: format!("Конфиг AmneziaWG применён к {iface} и сохранён"),
+            applied_items: count,
+            backup_id: None,
+        })
+    }
+
+    async fn post_rci_batched(&self, ops: &[Value]) -> Result<(), RtError> {
+        let url = format!("{}/rci/", self.base_url);
+        for chunk in ops.chunks(80) {
+            let resp = self
+                .http
+                .post(&url)
+                .json(chunk)
+                .send()
+                .await
+                .map_err(|e| RtError::Connection(format!("POST /rci/ failed: {e}")))?;
+
+            if !resp.status().is_success() {
+                return Err(RtError::Connection(format!(
+                    "POST /rci/ returned HTTP {}",
+                    resp.status()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value, RtError> {
         let url = format!("{}{}", self.base_url, path);
         let resp = self
@@ -190,6 +556,57 @@ impl RciClient {
         resp.json::<Value>()
             .await
             .map_err(|e| RtError::Config(format!("invalid JSON from {path}: {e}")))
+    }
+}
+
+fn build_route_op(rec: &StaticRouteRecord, remove: bool) -> Value {
+    let mut obj = serde_json::Map::new();
+    if remove {
+        obj.insert("no".into(), json!(true));
+    }
+    if let Some(host) = &rec.host {
+        obj.insert("host".into(), json!(host));
+    } else if let (Some(net), Some(mask)) = (&rec.network, &rec.mask) {
+        obj.insert("network".into(), json!(net));
+        obj.insert("mask".into(), json!(mask));
+    }
+    if let Some(gw) = &rec.gateway {
+        obj.insert("gateway".into(), json!(gw));
+    }
+    obj.insert("interface".into(), json!(rec.interface));
+    json!({"ip": {"route": Value::Object(obj)}})
+}
+
+fn build_cidr_add_op(cidr: &str, iface: &str) -> Option<Value> {
+    let (ip_str, prefix_str) = cidr.split_once('/')?;
+    let prefix: u32 = prefix_str.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    if prefix == 32 {
+        Some(json!({
+            "ip": {
+                "route": {
+                    "host": ip.to_string(),
+                    "interface": iface,
+                    "auto": true
+                }
+            }
+        }))
+    } else {
+        let mask_u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask = Ipv4Addr::from(mask_u32);
+        Some(json!({
+            "ip": {
+                "route": {
+                    "network": ip.to_string(),
+                    "mask": mask.to_string(),
+                    "interface": iface,
+                    "auto": true
+                }
+            }
+        }))
     }
 }
 
@@ -249,6 +666,74 @@ fn compute_mem_pct(system: &Value) -> Option<u64> {
     None
 }
 
+fn parse_interfaces(val: &Value) -> Vec<InterfaceInfo> {
+    let Some(map) = val.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (id, item) in map {
+        let kind = pick_str(item, &["type"]).unwrap_or_else(|| "Unknown".into());
+        let state = pick_str(item, &["state"]).unwrap_or_default();
+        let up = state.eq_ignore_ascii_case("up")
+            || item.get("link").and_then(|v| v.as_str()) == Some("up");
+        let low = id.to_ascii_lowercase();
+        let is_vpn = low.contains("wireguard")
+            || low.contains("openvpn")
+            || low.contains("sstp")
+            || low.contains("l2tp")
+            || low.contains("ike");
+        out.push(InterfaceInfo {
+            id: id.clone(),
+            kind,
+            up,
+            is_vpn,
+        });
+    }
+    out.sort_by(|a, b| b.is_vpn.cmp(&a.is_vpn).then(a.id.cmp(&b.id)));
+    out
+}
+
+fn parse_static_routes(val: &Value) -> Vec<StaticRouteRecord> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let interface = match pick_str(item, &["interface"]) {
+            Some(s) => s,
+            None => continue,
+        };
+        let host = pick_str(item, &["host"]);
+        let network = pick_str(item, &["network"]);
+        let mask = pick_str(item, &["mask"]);
+        let gateway = pick_str(item, &["gateway"]);
+
+        let cidr = if let Some(h) = &host {
+            Some(format!("{h}/32"))
+        } else if let (Some(n), Some(m)) = (&network, &mask) {
+            mask_to_prefix(m).map(|p| format!("{n}/{p}"))
+        } else {
+            None
+        };
+
+        out.push(StaticRouteRecord {
+            network,
+            mask,
+            host,
+            gateway,
+            interface,
+            cidr,
+        });
+    }
+    out
+}
+
+fn mask_to_prefix(mask: &str) -> Option<u32> {
+    let ip: Ipv4Addr = mask.parse().ok()?;
+    let val: u32 = ip.into();
+    Some(val.leading_ones())
+}
+
 fn parse_routes(val: &Value) -> Vec<RouteEntry> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
@@ -286,5 +771,11 @@ mod tests {
         let parsed = parse_routes(&raw);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].interface, "Wireguard0");
+    }
+
+    #[test]
+    fn converts_mask_to_prefix() {
+        assert_eq!(mask_to_prefix("255.255.0.0"), Some(16));
+        assert_eq!(mask_to_prefix("255.255.255.128"), Some(25));
     }
 }

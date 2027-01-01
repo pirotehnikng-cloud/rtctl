@@ -13,13 +13,13 @@
         <div class="logo-badge">rt</div>
         <div>
           <div class="brand-name">rtctl</div>
-          <div class="brand-sub">v0.3.0 · Keenetic</div>
+          <div class="brand-sub">v0.4.0 · Keenetic</div>
         </div>
       </div>
 
       <nav class="nav">
-        <button class="nav-item active" data-tab="overview">Обзор и советы</button>
-        <button class="nav-item" data-tab="catalog">База маршрутов</button>
+        <button class="nav-item active" data-tab="overview">Обзор и действия</button>
+        <button class="nav-item" data-tab="catalog">База (OpenCCK + v2fly)</button>
         <button class="nav-item" data-tab="amnezia">AmneziaWG</button>
         <button class="nav-item" data-tab="backups">Подключение и бэкапы</button>
       </nav>
@@ -39,12 +39,11 @@
       <section id="tab-overview" class="tab active">
         <header class="page-header">
           <div>
-            <h1>Обзор и рекомендации</h1>
-            <p class="muted">Состояние роутера, нагрузка, реальные маршруты и быстрые советы</p>
+            <h1>Обзор и конкретные действия</h1>
+            <p class="muted">Анализ таблицы маршрутов, рекомендации под железо и исправление в 1 клик</p>
           </div>
           <div class="row-gap">
             <button id="btn-refresh-live" class="btn hidden">Обновить с роутера</button>
-            <button id="btn-optimize-selected" class="btn btn-primary">Схлопнуть выбранные маршруты</button>
           </div>
         </header>
 
@@ -67,14 +66,20 @@
           <div class="card">
             <div class="card-label">Оценка нагрузки</div>
             <div id="stat-load" class="stat-value ok">В норме</div>
-            <div class="muted small">Рекомендуется CIDR-агрегация</div>
+            <div id="stat-os-badge" class="muted small">KeeneticOS</div>
           </div>
         </div>
 
         <div class="card mt-16">
-          <div class="card-title">Рекомендации и диагностика</div>
+          <div class="card-title">Рекомендации для вашей модели</div>
           <p id="model-recommendation" class="body-text">Загрузка профиля...</p>
           <ul id="diagnostics-list" class="diag-list"></ul>
+        </div>
+
+        <div id="actions-card" class="card mt-16 hidden">
+          <div class="card-title">Рекомендуемые действия (с автобэкапом)</div>
+          <div id="action-status" class="muted small"></div>
+          <div id="suggestions-list" class="stack mt-12"></div>
         </div>
 
         <div id="live-routes-card" class="card mt-16 hidden">
@@ -93,29 +98,64 @@
             </table>
           </div>
         </div>
-
-        <div id="optimize-result" class="card mt-16 hidden">
-          <div class="card-title">Результат оптимизации маршрутов</div>
-          <p id="optimize-summary" class="body-text"></p>
-          <pre id="optimize-output" class="code-box"></pre>
-        </div>
       </section>
 
       <section id="tab-catalog" class="tab">
         <header class="page-header">
           <div>
-            <h1>Встроенная база маршрутов</h1>
-            <p class="muted">Прозрачный каталог групп: домены, подсети и влияние на CPU</p>
+            <h1>База маршрутов (OpenCCK + v2fly)</h1>
+            <p class="muted">Единый каталог сервисов: безопасные IP-сети и списки для «Маршрутов DNS» KeeneticOS 5.x</p>
+          </div>
+          <div class="row-gap">
+            <button id="btn-load-full-catalog" class="btn">Загрузить полную базу (OpenCCK + v2fly)</button>
           </div>
         </header>
-        <div id="catalog-list" class="stack"></div>
+
+        <div class="card">
+          <div class="grid-3">
+            <div>
+              <label class="field-label" for="cat-mode">Режим применения</label>
+              <select id="cat-mode">
+                <option value="dns">Маршруты DNS (KeeneticOS 5.0+, рекомендуется для Start)</option>
+                <option value="ip">Сжатые IPv4-маршруты (статические, любая ОС)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cat-iface">Целевой интерфейс</label>
+              <select id="cat-iface">
+                <option value="Wireguard0">Wireguard0</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cat-filter">Фильтр по категории</label>
+              <select id="cat-filter">
+                <option value="all">Все категории</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row-gap mt-12">
+            <input id="cat-search" class="flex-1" type="text" placeholder="Поиск сервиса или домена (например: discord, youtube, gemini, steam)..." />
+            <button id="btn-preview-selection" class="btn">Проверить и собрать</button>
+            <button id="btn-apply-selection" class="btn btn-primary" disabled>Применить на роутер</button>
+          </div>
+          <div id="catalog-status" class="muted small mt-12">Загружен базовый каталог (20 категорий). Нажмите «Загрузить полную базу» для всех ~1100+ сервисов.</div>
+        </div>
+
+        <div id="preview-card" class="card mt-16 hidden">
+          <div class="card-title" id="preview-title">Предпросмотр списка</div>
+          <div id="preview-warnings" class="warnings"></div>
+          <pre id="preview-output" class="code-box"></pre>
+        </div>
+
+        <div id="catalog-list" class="stack mt-16"></div>
       </section>
 
       <section id="tab-amnezia" class="tab">
         <header class="page-header">
           <div>
             <h1>AmneziaWG / WireGuard</h1>
-            <p class="muted">Вставьте конфиг .conf прямо из буфера обмена — программа подготовит план команд (dry-run)</p>
+            <p class="muted">Вставьте конфиг .conf — можно посмотреть план команд или сразу установить на роутер</p>
           </div>
         </header>
         <div class="card">
@@ -127,8 +167,10 @@
           </div>
           <label class="field-label mt-12" for="awg-input">Конфиг AmneziaWG (.conf)</label>
           <textarea id="awg-input" rows="10" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.8.1.2/32&#10;Jc = 4&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 1.2.3.4:51820"></textarea>
-          <div class="mt-12">
-            <button id="btn-plan-awg" class="btn btn-primary">Построить план команд (dry-run)</button>
+          <div class="row-gap mt-12">
+            <button id="btn-plan-awg" class="btn">Построить план (dry-run)</button>
+            <button id="btn-apply-awg" class="btn btn-primary">Установить на роутер (с бэкапом)</button>
+            <span id="awg-status" class="muted small"></span>
           </div>
         </div>
         <div id="awg-plan-card" class="card mt-16 hidden">
@@ -142,7 +184,7 @@
         <header class="page-header">
           <div>
             <h1>Подключение к Keenetic и бэкапы</h1>
-            <p class="muted">Живое подключение через RCI HTTP API (/auth) и снятие running-config</p>
+            <p class="muted">Авторизация через RCI HTTP API (/auth) и автобэкапы running-config</p>
           </div>
         </header>
 
@@ -172,7 +214,7 @@
 
         <div class="card mt-16">
           <div class="card-title">Снятые бэкапы (running-config)</div>
-          <div id="backups-empty" class="muted small">Пока нет бэкапов. Подключитесь к роутеру и нажмите «Снять бэкап сейчас».</div>
+          <div id="backups-empty" class="muted small">Пока нет бэкапов. Они создаются автоматически перед каждым изменением на роутере.</div>
           <div id="backups-list" class="stack mt-12"></div>
           <pre id="backup-preview" class="code-box hidden"></pre>
         </div>
