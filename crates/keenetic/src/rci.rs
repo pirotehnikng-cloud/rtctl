@@ -347,21 +347,62 @@ impl RciClient {
         let summarized = safe_rep.cidrs;
         let after = summarized.len();
 
-        let mut ops = Vec::with_capacity(records.len() + summarized.len() + 1);
-        for rec in &records {
-            ops.push(build_route_remove_op(rec));
-        }
+        let mut add_ops = Vec::with_capacity(summarized.len());
         for cidr in &summarized {
             if let Some(op) = build_cidr_add_op(cidr, iface) {
-                ops.push(op);
+                add_ops.push(op);
             }
         }
-        ops.push(json!({"system": {"configuration": {"save": {}}}}));
-        self.post_rci_batched(&ops).await?;
+        if add_ops.is_empty() {
+            return Err(RtError::Config("После сжатия не осталось валидных маршрутов".into()));
+        }
+
+        let del_ops: Vec<Value> = records.iter().map(build_route_remove_op).collect();
+        self.post_rci_batched_strict(&del_ops).await?;
+        self.post_rci_batched_strict(&add_ops).await?;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
 
         Ok(ApplyReport {
-            summary: format!("Маршруты на {iface} сжаты: {before} → {after}"),
+            summary: format!("Маршруты на {iface} сжаты и сохранены: {before} → {after}"),
             applied_items: after,
+            backup_id: None,
+        })
+    }
+
+    /// Restores `ip route ...` lines extracted from a saved backup text/JSON onto the router.
+    pub async fn restore_routes_from_raw(&self, raw_backup: &str) -> Result<ApplyReport, RtError> {
+        let mut records = parse_running_config_routes(raw_backup);
+        if records.is_empty() {
+            if let Ok(val) = serde_json::from_str::<Value>(raw_backup) {
+                records = parse_static_routes(&val);
+            }
+        }
+        if records.is_empty() {
+            return Err(RtError::Config(
+                "В выбранном бэкапе не найдено строк `ip route ...` для восстановления".into(),
+            ));
+        }
+
+        let mut ops = Vec::with_capacity(records.len());
+        for rec in &records {
+            if let Some(cli) = &rec.raw_cli {
+                ops.push(json!({"parse": format!("{cli} auto")}));
+            } else if let Some(cidr) = &rec.cidr {
+                if let Some(op) = build_cidr_add_op(cidr, &rec.interface) {
+                    ops.push(op);
+                }
+            }
+        }
+
+        let count = ops.len();
+        self.post_rci_batched_strict(&ops).await?;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
+
+        Ok(ApplyReport {
+            summary: format!("Восстановлено {count} маршрутов из бэкапа"),
+            applied_items: count,
             backup_id: None,
         })
     }
@@ -466,7 +507,7 @@ impl RciClient {
     ) -> Result<ApplyReport, RtError> {
         let safe_rep = safe_process_ipv4_cidrs(cidrs);
         let summarized = safe_rep.cidrs;
-        let mut ops = Vec::with_capacity(summarized.len() + 1);
+        let mut ops = Vec::with_capacity(summarized.len());
         for cidr in &summarized {
             if let Some(op) = build_cidr_add_op(cidr, iface) {
                 ops.push(op);
@@ -476,8 +517,9 @@ impl RciClient {
         if applied == 0 {
             return Err(RtError::Config("Нет валидных публичных IPv4 CIDR для применения".into()));
         }
-        ops.push(json!({"system": {"configuration": {"save": {}}}}));
-        self.post_rci_batched(&ops).await?;
+        self.post_rci_batched_strict(&ops).await?;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
 
         Ok(ApplyReport {
             summary: format!("Добавлено {applied} безопасных сжатых IPv4-маршрутов на {iface}"),
@@ -498,25 +540,38 @@ impl RciClient {
             return Err(RtError::Config("Список доменов пуст".into()));
         }
 
-        let mut cmds = Vec::new();
-        // Clean previous chunked groups (up to 16)
+        // Best-effort cleanup of previous rtctl groups (allowed to fail if they didn't exist)
+        let mut clean_cmds = Vec::new();
         for idx in 1..=16 {
             let name = format!("{group_prefix}-{idx}");
-            cmds.push(format!("no dns-proxy route object-group {name}"));
-            cmds.push(format!("no object-group fqdn {name}"));
+            clean_cmds.push(json!({"parse": "dns-proxy"}));
+            clean_cmds.push(json!({"parse": format!("no route object-group {name}")}));
+            clean_cmds.push(json!({"parse": "exit"}));
+            clean_cmds.push(json!({"parse": format!("no object-group fqdn {name}")}));
         }
+        let _ = self.post_rci_batched_lenient(&clean_cmds).await;
 
         for (i, chunk) in prep.chunks.iter().enumerate() {
             let name = format!("{group_prefix}-{}", i + 1);
-            for dom in chunk {
-                cmds.push(format!("object-group fqdn {name} include {dom}"));
+            // Send domains in self-contained submode batches so each HTTP POST starts & exits cleanly
+            for dom_batch in chunk.chunks(60) {
+                let mut cmds = Vec::with_capacity(dom_batch.len() + 2);
+                cmds.push(json!({"parse": format!("object-group fqdn {name}")}));
+                for dom in dom_batch {
+                    cmds.push(json!({"parse": format!("include {dom}")}));
+                }
+                cmds.push(json!({"parse": "exit"}));
+                self.post_rci_batched_strict(&cmds).await?;
             }
-            cmds.push(format!("dns-proxy route object-group {name} {iface} auto"));
+            let bind_cmds = vec![
+                json!({"parse": "dns-proxy"}),
+                json!({"parse": format!("route object-group {name} {iface} auto")}),
+                json!({"parse": "exit"}),
+            ];
+            self.post_rci_batched_strict(&bind_cmds).await?;
         }
-        cmds.push("system configuration save".to_string());
-
-        let ops: Vec<Value> = cmds.into_iter().map(|c| json!({"parse": c})).collect();
-        self.post_rci_batched(&ops).await?;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
 
         Ok(ApplyReport {
             summary: format!(
@@ -604,7 +659,19 @@ impl RciClient {
         Ok(Vec::new())
     }
 
+    async fn post_rci_batched_strict(&self, ops: &[Value]) -> Result<(), RtError> {
+        self.post_rci_batched_inner(ops, true).await
+    }
+
+    async fn post_rci_batched_lenient(&self, ops: &[Value]) -> Result<(), RtError> {
+        self.post_rci_batched_inner(ops, false).await
+    }
+
     async fn post_rci_batched(&self, ops: &[Value]) -> Result<(), RtError> {
+        self.post_rci_batched_inner(ops, true).await
+    }
+
+    async fn post_rci_batched_inner(&self, ops: &[Value], strict: bool) -> Result<(), RtError> {
         let url = format!("{}/rci/", self.base_url);
         for chunk in ops.chunks(80) {
             let resp = self
@@ -615,11 +682,24 @@ impl RciClient {
                 .await
                 .map_err(|e| RtError::Connection(format!("POST /rci/ failed: {e}")))?;
 
-            if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| RtError::Connection(format!("POST /rci/ read failed: {e}")))?;
+
+            if !status.is_success() {
                 return Err(RtError::Connection(format!(
-                    "POST /rci/ returned HTTP {}",
-                    resp.status()
+                    "POST /rci/ returned HTTP {status}: {text}"
                 )));
+            }
+
+            if strict && !text.trim().is_empty() {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    if let Some(err_msg) = find_rci_error(&val) {
+                        return Err(RtError::Config(format!("Keenetic RCI error: {err_msg}")));
+                    }
+                }
             }
         }
         Ok(())
@@ -683,29 +763,40 @@ fn build_cidr_add_op(cidr: &str, iface: &str) -> Option<Value> {
         return None;
     }
     let ip: Ipv4Addr = ip_str.parse().ok()?;
-    if prefix == 32 {
-        Some(json!({
-            "ip": {
-                "route": {
-                    "host": ip.to_string(),
-                    "interface": iface,
-                    "auto": true
+    let mask_u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = Ipv4Addr::from(mask_u32);
+    Some(json!({
+        "parse": format!("ip route {ip} {mask} {iface} auto")
+    }))
+}
+
+fn find_rci_error(val: &Value) -> Option<String> {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(e) = find_rci_error(item) {
+                    return Some(e);
                 }
             }
-        }))
-    } else {
-        let mask_u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
-        let mask = Ipv4Addr::from(mask_u32);
-        Some(json!({
-            "ip": {
-                "route": {
-                    "network": ip.to_string(),
-                    "mask": mask.to_string(),
-                    "interface": iface,
-                    "auto": true
+            None
+        }
+        Value::Object(map) => {
+            if map.get("status").and_then(|v| v.as_str()) == Some("error") {
+                return Some(
+                    map.get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown RCI error")
+                        .to_string(),
+                );
+            }
+            for v in map.values() {
+                if let Some(e) = find_rci_error(v) {
+                    return Some(e);
                 }
             }
-        }))
+            None
+        }
+        _ => None,
     }
 }
 

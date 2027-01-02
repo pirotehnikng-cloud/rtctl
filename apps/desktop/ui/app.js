@@ -301,6 +301,7 @@ function renderBackups(items) {
   const emptyEl = document.getElementById("backups-empty");
   const listEl = document.getElementById("backups-list");
   const previewEl = document.getElementById("backup-preview");
+  const statusEl = document.getElementById("backup-action-status");
   if (!items.length) {
     emptyEl.classList.remove("hidden");
     listEl.innerHTML = "";
@@ -317,9 +318,32 @@ function renderBackups(items) {
         <strong>${b.id}</strong>
         <div class="muted small">${b.device_model} · ${b.raw_config.length} байт</div>
       </div>
-      <button class="btn">Показать конфиг</button>
+      <div class="row-gap">
+        <button class="btn btn-primary btn-restore">Восстановить маршруты</button>
+        <button class="btn btn-bat">Показать .bat</button>
+        <button class="btn btn-show">Показать конфиг</button>
+      </div>
     `;
-    row.querySelector("button").addEventListener("click", () => {
+    row.querySelector(".btn-restore").addEventListener("click", async () => {
+      statusEl.textContent = `Восстанавливаю маршруты из ${b.id} на роутер...`;
+      try {
+        const rep = await invoke("restore_routes_from_backup", { backupId: b.id });
+        statusEl.textContent = rep.summary;
+        await refreshLiveRouter();
+      } catch (err) {
+        statusEl.textContent = `Ошибка восстановления: ${err}`;
+      }
+    });
+    row.querySelector(".btn-bat").addEventListener("click", async () => {
+      try {
+        const bat = await invoke("export_backup_bat", { backupId: b.id });
+        previewEl.classList.remove("hidden");
+        previewEl.textContent = bat;
+      } catch (err) {
+        statusEl.textContent = `Ошибка .bat: ${err}`;
+      }
+    });
+    row.querySelector(".btn-show").addEventListener("click", () => {
       previewEl.classList.remove("hidden");
       previewEl.textContent = b.raw_config;
     });
@@ -571,6 +595,11 @@ async function init() {
     populateCategoryFilter();
     renderCatalog();
     await refreshModelProfile();
+    await reloadBackups();
+    const bpath = await invoke("get_backups_path");
+    if (bpath) {
+      document.getElementById("backups-dir-path").textContent = `Папка на диске: ${bpath}`;
+    }
   }
 }
 

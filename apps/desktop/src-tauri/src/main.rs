@@ -511,8 +511,104 @@ async fn create_backup(
 }
 
 #[tauri::command]
-async fn list_backups(state: State<'_, AppState>) -> Result<Vec<BackupSnapshot>, String> {
-    Ok(state.backups.lock().await.clone())
+async fn list_backups(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<BackupSnapshot>, String> {
+    let mut map: std::collections::BTreeMap<String, BackupSnapshot> =
+        std::collections::BTreeMap::new();
+    for b in state.backups.lock().await.iter() {
+        map.insert(b.id.clone(), b.clone());
+    }
+    if let Some(dir) = backups_dir(&app) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !map.contains_key(stem) {
+                            if let Ok(raw_config) = fs::read_to_string(&path) {
+                                map.insert(
+                                    stem.to_string(),
+                                    BackupSnapshot {
+                                        id: stem.to_string(),
+                                        device_model: "Keenetic (с диска)".into(),
+                                        created_at: stem.trim_start_matches("backup-").into(),
+                                        raw_config,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut items: Vec<BackupSnapshot> = map.into_values().collect();
+    items.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(items)
+}
+
+#[tauri::command]
+async fn restore_routes_from_backup(
+    backup_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let backups = list_backups(app, state).await?;
+    let target = backups
+        .into_iter()
+        .find(|b| b.id == backup_id)
+        .ok_or_else(|| format!("Бэкап {backup_id} не найден"))?;
+    client
+        .restore_routes_from_raw(&target.raw_config)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_backup_bat(
+    backup_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let backups = list_backups(app, state).await?;
+    let target = backups
+        .into_iter()
+        .find(|b| b.id == backup_id)
+        .ok_or_else(|| format!("Бэкап {backup_id} не найден"))?;
+    let mut out = Vec::new();
+    for line in target.raw_config.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("ip route ") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 5 {
+            let net = parts[2];
+            let mask = parts[3];
+            if net.contains('.') && mask.contains('.') {
+                out.push(format!("route ADD {net} MASK {mask} 0.0.0.0"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("В этом бэкапе не найдено строк ip route".into());
+    }
+    Ok(out.join("\r\n"))
+}
+
+#[tauri::command]
+fn get_backups_path(app: tauri::AppHandle) -> String {
+    backups_dir(&app)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
 }
 
 fn backups_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -547,7 +643,10 @@ fn main() {
             refresh_router,
             disconnect_keenetic,
             create_backup,
-            list_backups
+            list_backups,
+            restore_routes_from_backup,
+            export_backup_bat,
+            get_backups_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running rtctl desktop");
