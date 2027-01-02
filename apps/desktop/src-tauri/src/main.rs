@@ -25,6 +25,7 @@ struct ProfileSummary {
     model: String,
     tier: String,
     route_budget: usize,
+    dns_budget: usize,
     recommendation: String,
 }
 
@@ -68,16 +69,18 @@ async fn fetch_full_catalog(state: State<'_, AppState>) -> Result<CatalogSnapsho
 #[tauri::command]
 fn inspect_model(model: String) -> ProfileSummary {
     let tier = rtctl_keenetic::classify_tier(&model);
+    let route_budget = tier.recommended_route_budget();
+    let dns_budget = tier.recommended_dns_budget();
     let recommendation = match tier {
-        RouterTier::Low => "Слабый CPU/RAM: держите статических маршрутов до 300. Для KeeneticOS 5.0+ используйте «Маршруты DNS» (разбиваются автоматически по 300 доменов).",
-        RouterTier::Mid => "Сбалансированное железо: подходит выборочная маршрутизация по доменам (5.0+) или сжатым IPv4 CIDR.",
-        RouterTier::High => "Мощная модель: есть запас под крупные списки маршрутов, AmneziaWG и пакеты Entware.",
-    }
-    .into();
+        RouterTier::Low => format!("Слабый CPU/RAM: держите статических маршрутов до {route_budget} и DNS-доменов до {dns_budget}. Не добавляйте десятки сервисов сразу — выбирайте только 2–5 нужных."),
+        RouterTier::Mid => format!("Сбалансированное железо: бюджет до {route_budget} IP-маршрутов или до {dns_budget} доменов в DNS-маршрутизации."),
+        RouterTier::High => format!("Мощная модель: есть запас до {route_budget} IP-маршрутов и до {dns_budget} DNS-доменов."),
+    };
     ProfileSummary {
         model,
         tier: format!("{tier:?}"),
-        route_budget: tier.recommended_route_budget(),
+        route_budget,
+        dns_budget,
         recommendation,
     }
 }
@@ -174,6 +177,14 @@ async fn preview_selection(
         }
         let prep = rtctl_keenetic::prepare_keenetic_dns_domains(&raw_domains, 300);
         warnings.extend(prep.warnings);
+        let dns_budget = tier.recommended_dns_budget();
+        let over_budget = prep.output_count > dns_budget;
+        if over_budget {
+            warnings.push(format!(
+                "Внимание: выбрано {} доменов при безопасном лимите {} для {}! Слишком большой DNS-список нагрузит CPU роутера на 100%.",
+                prep.output_count, dns_budget, model
+            ));
+        }
         let chunk_count = prep.chunks.len();
         let entries_preview: Vec<String> = prep
             .chunks
@@ -187,8 +198,8 @@ async fn preview_selection(
             output_count: prep.output_count,
             chunk_count,
             trimmed_or_absorbed: prep.absorbed_subdomains,
-            budget,
-            over_budget: false,
+            budget: dns_budget,
+            over_budget,
             warnings,
             skipped_domain_only: Vec::new(),
             entries_preview,
@@ -306,6 +317,20 @@ async fn audit_router_routes(
 }
 
 #[tauri::command]
+async fn cleanup_dns_rules(state: State<'_, AppState>) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    client
+        .cleanup_rtctl_dns_groups("rtctl")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn execute_optimization_plan(
     iface: String,
     remove_cidrs: Vec<String>,
@@ -321,6 +346,23 @@ async fn execute_optimization_plan(
         .await
         .clone()
         .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+
+    if replace_mode == "dns" {
+        let model = state
+            .last_model
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| "Keenetic Start".into());
+        let dns_budget = rtctl_keenetic::classify_tier(&model).recommended_dns_budget();
+        let prep = rtctl_keenetic::prepare_keenetic_dns_domains(&dns_domains, 300);
+        if prep.output_count > dns_budget {
+            return Err(format!(
+                "Слишком много доменов ({} при лимите {} для {}). Чтобы не перегрузить CPU роутера, выберите только 2–5 нужных сервисов во вкладке «База маршрутов».",
+                prep.output_count, dns_budget, model
+            ));
+        }
+    }
 
     let backup_id = auto_backup(&app, &state, &client).await;
 
@@ -348,8 +390,14 @@ async fn execute_optimization_plan(
         });
     }
 
+    let to_add = if compressed_cidrs.is_empty() {
+        rtctl_keenetic::safe_process_ipv4_cidrs(&remove_cidrs).cidrs
+    } else {
+        compressed_cidrs
+    };
+
     let mut rep = client
-        .replace_interface_cidrs(&iface, &remove_cidrs, &compressed_cidrs)
+        .replace_interface_cidrs(&iface, &remove_cidrs, &to_add)
         .await
         .map_err(|e| e.to_string())?;
     rep.backup_id = backup_id;
@@ -416,6 +464,20 @@ async fn apply_selection_to_router(
 
     let mut report = if mode == "dns" {
         let domains: Vec<String> = items.into_iter().flat_map(|i| i.domains).collect();
+        let model = state
+            .last_model
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| "Keenetic Start".into());
+        let dns_budget = rtctl_keenetic::classify_tier(&model).recommended_dns_budget();
+        let prep = rtctl_keenetic::prepare_keenetic_dns_domains(&domains, 300);
+        if prep.output_count > dns_budget {
+            return Err(format!(
+                "Выбрано {} доменов при безопасном лимите {} для {}. Снимите лишние сервисы, чтобы не перегрузить CPU роутера.",
+                prep.output_count, dns_budget, model
+            ));
+        }
         client
             .apply_dns_routes("rtctl", &iface, &domains)
             .await
@@ -687,6 +749,7 @@ fn main() {
             optimize_routes,
             preview_selection,
             audit_router_routes,
+            cleanup_dns_rules,
             execute_optimization_plan,
             apply_audit_action,
             apply_selection_to_router,

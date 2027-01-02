@@ -32,6 +32,15 @@ impl RouterTier {
             RouterTier::High => 5000,
         }
     }
+
+    /// Recommended upper bound for DNS-proxy FQDN domains to prevent CPU overload on weak routers.
+    pub fn recommended_dns_budget(self) -> usize {
+        match self {
+            RouterTier::Low => 150,
+            RouterTier::Mid => 600,
+            RouterTier::High => 1500,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

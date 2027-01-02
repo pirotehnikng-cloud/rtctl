@@ -528,6 +528,27 @@ impl RciClient {
         })
     }
 
+    /// Removes all `rtctl-*` DNS-proxy routes and FQDN object-groups to immediately relieve CPU load.
+    pub async fn cleanup_rtctl_dns_groups(&self, group_prefix: &str) -> Result<ApplyReport, RtError> {
+        let mut cmds = Vec::new();
+        for idx in 1..=32 {
+            let name = format!("{group_prefix}-{idx}");
+            cmds.push(json!({"parse": "dns-proxy"}));
+            cmds.push(json!({"parse": format!("no route object-group {name}")}));
+            cmds.push(json!({"parse": "exit"}));
+            cmds.push(json!({"parse": format!("no object-group fqdn {name}")}));
+        }
+        let _ = self.post_rci_batched_lenient(&cmds).await;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
+
+        Ok(ApplyReport {
+            summary: format!("Очищены DNS-группы {group_prefix}-1..32 и сохранена конфигурация"),
+            applied_items: 32,
+            backup_id: None,
+        })
+    }
+
     /// Applies domain-based DNS routing (KeeneticOS 5.0+) split into 300-domain chunks (`object-group fqdn`).
     pub async fn apply_dns_routes(
         &self,

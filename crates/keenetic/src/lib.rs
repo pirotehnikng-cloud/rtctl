@@ -238,9 +238,12 @@ pub fn audit_routes_against_db(
 ) -> RouteAuditReport {
     let mut parsed_services: Vec<(&KnownServiceCidrs, Vec<(u32, u32)>)> = Vec::new();
     for svc in db_services {
+        // Ignore overly broad shared CDN/cloud supernets (< /17) during attribution
+        // so one Cloudflare/AWS/Google route doesn't falsely pull 200 unrelated services.
         let ranges: Vec<(u32, u32)> = svc
             .cidrs
             .iter()
+            .filter(|c| cidr_prefix_len(c).is_some_and(|p| p >= 17))
             .filter_map(|c| parse_cidr_range(c))
             .collect();
         if !ranges.is_empty() {
@@ -447,6 +450,13 @@ fn parse_cidr_range(s: &str) -> Option<(u32, u32)> {
     let start = ip & mask;
     let end = start | !mask;
     Some((start, end))
+}
+
+fn cidr_prefix_len(s: &str) -> Option<u32> {
+    match s.trim().split_once('/') {
+        Some((_, p)) => p.trim().parse::<u32>().ok(),
+        None => Some(32),
+    }
 }
 
 #[cfg(test)]

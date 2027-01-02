@@ -6,6 +6,7 @@ const state = {
   completedSuggestions: new Set(),
   model: "Keenetic Start (KN-1111)",
   budget: 300,
+  dnsBudget: 150,
   connected: false,
   liveSnapshot: null,
   lastAudit: null,
@@ -244,6 +245,11 @@ function renderWizardStep2() {
       `<li><strong>Сервисы, переводимые на DNS:</strong> ${audit.matched_services.join(", ") || "—"}</li>`,
     ].join("");
     const wList = [];
+    if (audit.matched_domains.length > state.dnsBudget) {
+      wList.push(
+        `Слишком много доменов (${audit.matched_domains.length} при лимите ${state.dnsBudget} для ${state.model}). Для слабой модели выберите режим сжатия IP или настройте 2–5 сервисов вручную во вкладке «База маршрутов».`
+      );
+    }
     if (audit.has_telegram) {
       wList.push("Telegram часто работает напрямую по IP без DNS — для него при необходимости можно оставить IP-маршруты во вкладке «База маршрутов».");
     }
@@ -271,6 +277,7 @@ function applyLiveSnapshot(snap) {
   pill.className = "pill pill-low";
 
   document.getElementById("btn-refresh-live").classList.remove("hidden");
+  document.getElementById("btn-cleanup-dns").classList.remove("hidden");
   document.getElementById("btn-disconnect").classList.remove("hidden");
   document.getElementById("btn-backup-now").classList.remove("hidden");
   document.getElementById("audit-card").classList.remove("hidden");
@@ -319,6 +326,7 @@ function clearLiveSnapshot() {
   pill.textContent = "Демо-режим";
   pill.className = "pill pill-demo";
   document.getElementById("btn-refresh-live").classList.add("hidden");
+  document.getElementById("btn-cleanup-dns").classList.add("hidden");
   document.getElementById("btn-disconnect").classList.add("hidden");
   document.getElementById("btn-backup-now").classList.add("hidden");
   document.getElementById("actions-card").classList.add("hidden");
@@ -351,6 +359,7 @@ async function refreshModelProfile() {
   if (!invoke) return;
   const profile = await invoke("inspect_model", { model: state.model });
   state.budget = profile.route_budget;
+  state.dnsBudget = profile.dns_budget;
   document.getElementById("stat-tier").textContent = profile.tier;
   document.getElementById("stat-model").textContent = profile.model;
   document.getElementById("model-recommendation").textContent = profile.recommendation;
@@ -621,6 +630,19 @@ async function init() {
       applyLiveSnapshot(snap);
     } catch (err) {
       statusEl.textContent = `Ошибка: ${err}`;
+    }
+  });
+
+  document.getElementById("btn-cleanup-dns").addEventListener("click", async () => {
+    if (!invoke) return;
+    const statusEl = document.getElementById("audit-status");
+    statusEl.textContent = "Удаляю все DNS-группы rtctl-* с роутера...";
+    try {
+      const rep = await invoke("cleanup_dns_rules");
+      statusEl.textContent = rep.summary;
+      await refreshLiveRouter();
+    } catch (err) {
+      statusEl.textContent = `Ошибка очистки DNS: ${err}`;
     }
   });
 
