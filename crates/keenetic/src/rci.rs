@@ -228,12 +228,12 @@ impl RciClient {
                 if supports_dns_routing {
                     suggestions.push(ActionSuggestion {
                         id: format!("dns-mode-{iface}"),
-                        title: format!("Перейти на DNS-маршрутизацию (KeeneticOS {os_version})"),
+                        title: format!("Заменить тяжёлые IP на {iface} на DNS-маршруты (KeeneticOS {os_version})"),
                         description: format!(
-                            "У вас KeeneticOS {os_version} и {current_count} статических маршрутов на {iface} (бюджет {model}: {budget}). Очистите статику и выберите нужные сервисы из OpenCCK в режиме «Домены (DNS)» — это резко снизит нагрузку на RAM."
+                            "У вас KeeneticOS {os_version} и {current_count} статических маршрутов на {iface} (бюджет {model}: {budget}). Запустите Мастер оптимизации ниже — он сохранит ваши личные IP и переведёт нагрузку на DNS."
                         ),
                         severity: "high".into(),
-                        action_kind: "clear_routes".into(),
+                        action_kind: "open_wizard".into(),
                         target_interface: Some(iface.clone()),
                         before_count: Some(current_count),
                         after_count: Some(0),
@@ -243,7 +243,7 @@ impl RciClient {
                         id: format!("trim-{iface}"),
                         title: format!("Очистить лишние маршруты на {iface}"),
                         description: format!(
-                            "На {iface} сейчас {current_count} маршрутов при бюджете {budget} для {model}. Можно очистить старые правила и загрузить только нужные группы из OpenCCK."
+                            "На {iface} сейчас {current_count} маршрутов при бюджете {budget} для {model}. Можно заменить их на компактный набор из встроенной базы."
                         ),
                         severity: "high".into(),
                         action_kind: "clear_routes".into(),

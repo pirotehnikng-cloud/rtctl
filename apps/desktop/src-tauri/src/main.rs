@@ -207,7 +207,7 @@ async fn preview_selection(
         let mut warnings = rep.broad_warnings;
         if !skipped_domain_only.is_empty() {
             warnings.push(format!(
-                "Пропущено {} сервисов из v2fly (доступны только в режиме DNS-маршрутов).",
+                "Пропущено {} сервисов, доступных только в режиме DNS-маршрутов.",
                 skipped_domain_only.len()
             ));
         }
@@ -270,6 +270,7 @@ async fn collect_db_cidrs(state: &State<'_, AppState>) -> Vec<KnownServiceCidrs>
                 id: s.id.clone(),
                 name: s.name.clone(),
                 cidrs: s.cidrs.clone(),
+                domains: s.domains.clone(),
             })
             .collect();
     }
@@ -280,6 +281,7 @@ async fn collect_db_cidrs(state: &State<'_, AppState>) -> Vec<KnownServiceCidrs>
             id: g.id,
             name: g.name,
             cidrs: g.cidrs,
+            domains: g.domains,
         })
         .collect()
 }
@@ -301,6 +303,57 @@ async fn audit_router_routes(
         .map_err(|e| e.to_string())?;
     let db = collect_db_cidrs(&state).await;
     Ok(rtctl_keenetic::audit_routes_against_db(&iface, &router_cidrs, &db))
+}
+
+#[tauri::command]
+async fn execute_optimization_plan(
+    iface: String,
+    remove_cidrs: Vec<String>,
+    replace_mode: String,
+    dns_domains: Vec<String>,
+    compressed_cidrs: Vec<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+
+    let backup_id = auto_backup(&app, &state, &client).await;
+
+    if replace_mode == "dns" {
+        if dns_domains.is_empty() {
+            return Err("Не найдено доменов для замены на DNS-маршрутизацию".into());
+        }
+        // Apply DNS groups first so if anything fails, static routes are preserved
+        let dns_rep = client
+            .apply_dns_routes("rtctl", &iface, &dns_domains)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut removed_msg = String::new();
+        if !remove_cidrs.is_empty() {
+            let del_rep = client
+                .replace_interface_cidrs(&iface, &remove_cidrs, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            removed_msg = format!(" · {}", del_rep.summary);
+        }
+        return Ok(ApplyReport {
+            summary: format!("{}{}", dns_rep.summary, removed_msg),
+            applied_items: dns_rep.applied_items,
+            backup_id,
+        });
+    }
+
+    let mut rep = client
+        .replace_interface_cidrs(&iface, &remove_cidrs, &compressed_cidrs)
+        .await
+        .map_err(|e| e.to_string())?;
+    rep.backup_id = backup_id;
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -634,6 +687,7 @@ fn main() {
             optimize_routes,
             preview_selection,
             audit_router_routes,
+            execute_optimization_plan,
             apply_audit_action,
             apply_selection_to_router,
             compress_router_routes,

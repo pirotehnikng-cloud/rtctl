@@ -30,6 +30,7 @@ pub struct KnownServiceCidrs {
     pub id: String,
     pub name: String,
     pub cidrs: Vec<String>,
+    pub domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,9 @@ pub struct RouteAuditReport {
     pub total_routes: usize,
     pub matched_routes: Vec<String>,
     pub matched_services: Vec<String>,
+    pub matched_domains: Vec<String>,
+    pub matched_domain_chunks: usize,
+    pub has_telegram: bool,
     pub unmatched_routes: Vec<String>,
     pub unmatched_compressed: Vec<String>,
     pub unmatched_warnings: Vec<String>,
@@ -247,6 +251,8 @@ pub fn audit_routes_against_db(
     let mut matched_routes = Vec::new();
     let mut unmatched_routes = Vec::new();
     let mut matched_services_set = BTreeSet::new();
+    let mut matched_raw_domains = Vec::new();
+    let mut has_telegram = false;
 
     for raw in router_cidrs {
         let Some((rs, re)) = parse_cidr_range(raw) else {
@@ -257,7 +263,12 @@ pub fn audit_routes_against_db(
             // Check overlap (or containment) between router CIDR and known service CIDR
             if ranges.iter().any(|&(ks, ke)| rs <= ke && re >= ks) {
                 found_match = true;
-                matched_services_set.insert(svc.name.clone());
+                if matched_services_set.insert(svc.name.clone()) {
+                    matched_raw_domains.extend(svc.domains.clone());
+                    if svc.id.contains("telegram") || svc.id == "messengers" {
+                        has_telegram = true;
+                    }
+                }
             }
         }
         if found_match {
@@ -266,6 +277,10 @@ pub fn audit_routes_against_db(
             unmatched_routes.push(raw.clone());
         }
     }
+
+    let dns_prep = prepare_keenetic_dns_domains(&matched_raw_domains, 300);
+    let matched_domain_chunks = dns_prep.chunks.len();
+    let matched_domains: Vec<String> = dns_prep.chunks.into_iter().flatten().collect();
 
     let unmatched_safe = safe_process_ipv4_cidrs(&unmatched_routes);
     let mut unmatched_warnings = unmatched_safe.broad_warnings.clone();
@@ -279,27 +294,26 @@ pub fn audit_routes_against_db(
     let mut alternatives = Vec::new();
     if !matched_routes.is_empty() {
         alternatives.push(format!(
-            "Найдено {} маршрутов, совпадающих с базой ({}). Их можно удалить или заменить на DNS-маршрутизацию, не трогая ваши личные IP.",
+            "Найдено {} нагружающих маршрутов из базы ({} сервисов). Их можно перевести в DNS-маршруты ({} доменов в {} списках), сохранив все ваши личные IP.",
             matched_routes.len(),
-            matched_services_set.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            matched_services_set.len(),
+            matched_domains.len(),
+            matched_domain_chunks
         ));
     }
     if unmatched_routes.is_empty() {
-        alternatives.push("Все маршруты на этом интерфейсе есть в базе — неизвестных пользовательских IP нет.".into());
+        alternatives.push("Все маршруты на этом интерфейсе есть в базе — неизвестных личных IP нет.".into());
+    } else if unmatched_safe.output_count < unmatched_routes.len() {
+        alternatives.push(format!(
+            "Ваши {} личных IP останутся без изменений (или при желании их можно сжать до {} подсетей без потери адресов).",
+            unmatched_routes.len(),
+            unmatched_safe.output_count
+        ));
     } else {
-        if unmatched_safe.output_count < unmatched_routes.len() {
-            alternatives.push(format!(
-                "Альтернатива для {} неизвестных IP: можно сжать их до {} подсетей (экономия {} записей без потери адресов).",
-                unmatched_routes.len(),
-                unmatched_safe.output_count,
-                unmatched_routes.len().saturating_sub(unmatched_safe.output_count)
-            ));
-        } else {
-            alternatives.push(format!(
-                "{} неизвестных IP можно оставить как есть (защита от удаления) либо при необходимости заменить на доменную группу из v2fly.",
-                unmatched_routes.len()
-            ));
-        }
+        alternatives.push(format!(
+            "Ваши {} личных IP (которых нет в базе) будут полностью сохранены в маршрутизации роутера.",
+            unmatched_routes.len()
+        ));
     }
 
     RouteAuditReport {
@@ -307,6 +321,9 @@ pub fn audit_routes_against_db(
         total_routes: matched_routes.len() + unmatched_routes.len(),
         matched_routes,
         matched_services: matched_services_set.into_iter().collect(),
+        matched_domains,
+        matched_domain_chunks,
+        has_telegram,
         unmatched_routes,
         unmatched_compressed: unmatched_safe.cidrs,
         unmatched_warnings,
@@ -484,6 +501,7 @@ mod tests {
             id: "discord".into(),
             name: "Discord".into(),
             cidrs: vec!["162.159.128.0/20".into()],
+            domains: vec!["discord.com".into()],
         }];
         let audit = audit_routes_against_db("Wireguard0", &router, &db);
         assert_eq!(audit.matched_routes, vec!["162.159.128.0/24"]);

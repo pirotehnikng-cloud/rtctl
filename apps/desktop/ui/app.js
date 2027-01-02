@@ -3,6 +3,7 @@ const invoke = window.__TAURI__?.core?.invoke;
 const state = {
   items: [],
   enabled: new Set(),
+  completedSuggestions: new Set(),
   model: "Keenetic Start (KN-1111)",
   budget: 300,
   connected: false,
@@ -65,7 +66,7 @@ function renderCatalog() {
         <div class="row-gap">
           <strong>${item.name}</strong>
           ${typeBadge}
-          <span class="muted small">${item.group} · ${item.source}</span>
+          <span class="muted small">${item.group}</span>
         </div>
         <p class="muted small mt-12">${item.description || item.domains.slice(0, 6).join(", ")}</p>
       </div>
@@ -126,18 +127,21 @@ function renderSuggestions(snap) {
   const card = document.getElementById("actions-card");
   const list = document.getElementById("suggestions-list");
   list.innerHTML = "";
-  if (!snap.suggestions.length) {
+  const pending = snap.suggestions.filter((s) => !state.completedSuggestions.has(s.id));
+  if (!pending.length) {
     card.classList.add("hidden");
     return;
   }
   card.classList.remove("hidden");
 
-  for (const s of snap.suggestions) {
+  for (const s of pending) {
     const row = document.createElement("div");
     row.className = "card group-card";
     const sevClass = s.severity === "high" ? "pill-high" : "pill-medium";
     const btnLabel = s.action_kind === "compress_routes"
       ? `Сжать (${s.before_count} → ${s.after_count})`
+      : s.action_kind === "open_wizard"
+      ? "Запустить мастер оптимизации"
       : `Очистить статику ${s.target_interface || ""}`;
 
     row.innerHTML = `
@@ -151,11 +155,19 @@ function renderSuggestions(snap) {
       <button class="btn btn-primary">${btnLabel}</button>
     `;
     row.querySelector("button").addEventListener("click", async () => {
+      if (s.action_kind === "open_wizard") {
+        document.getElementById("audit-card").scrollIntoView({ behavior: "smooth" });
+        document.getElementById("btn-run-audit").click();
+        return;
+      }
       const statusEl = document.getElementById("action-status");
       statusEl.textContent = "Создаю автобэкап и применяю изменения на роутер...";
       try {
         const cmd = s.action_kind === "compress_routes" ? "compress_router_routes" : "clear_router_routes";
         const rep = await invoke(cmd, { iface: s.target_interface || "Wireguard0" });
+        state.completedSuggestions.add(s.id);
+        row.remove();
+        if (!list.children.length) card.classList.add("hidden");
         statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
         await refreshLiveRouter();
         await reloadBackups();
@@ -184,26 +196,69 @@ function populateInterfaces(snap) {
   }
 }
 
-function renderAuditReport(audit) {
+function renderAuditStep1(audit) {
   state.lastAudit = audit;
-  document.getElementById("audit-result").classList.remove("hidden");
+  document.getElementById("wizard-step-1").classList.remove("hidden");
+  document.getElementById("wizard-step-2").classList.add("hidden");
+
   document.getElementById("audit-matched-count").textContent = String(audit.matched_routes.length);
   document.getElementById("audit-matched-services").textContent =
-    audit.matched_services.slice(0, 5).join(", ") || "Нет совпадений";
+    audit.matched_services.slice(0, 6).join(", ") || "Нет совпадений с базой";
   document.getElementById("audit-custom-count").textContent = String(audit.unmatched_routes.length);
-  document.getElementById("audit-custom-compressed").textContent = String(audit.unmatched_compressed.length);
+  document.getElementById("audit-dns-count").textContent = String(audit.matched_domains.length);
+  document.getElementById("audit-dns-chunks").textContent =
+    audit.matched_domain_chunks > 0
+      ? `${audit.matched_domain_chunks} списк(а/ов) DNS по ≤300 доменов`
+      : "Нет доменов для замены";
 
-  document.getElementById("audit-alternatives").innerHTML =
-    audit.alternatives.map((a) => `<li>${a}</li>`).join("");
+  document.getElementById("audit-custom-preview").textContent =
+    audit.unmatched_routes.join("\n") || "Неизвестных личных IP нет — все маршруты есть в базе.";
   document.getElementById("audit-warnings").innerHTML =
     audit.unmatched_warnings.map((w) => `<div>⚠ ${w}</div>`).join("");
-  document.getElementById("audit-custom-preview").textContent =
-    audit.unmatched_routes.join("\n") || "Неизвестных IP нет — все маршруты есть в базе.";
 
-  document.getElementById("btn-audit-remove-known").disabled = audit.matched_routes.length === 0;
+  document.getElementById("btn-wizard-next").disabled = audit.matched_routes.length === 0;
   document.getElementById("btn-audit-compress-custom").disabled =
     audit.unmatched_routes.length === 0 ||
     audit.unmatched_compressed.length >= audit.unmatched_routes.length;
+}
+
+function renderWizardStep2() {
+  const audit = state.lastAudit;
+  if (!audit) return;
+
+  const modeSel = document.getElementById("wizard-replace-mode");
+  if (audit.matched_domains.length === 0) {
+    modeSel.value = "compress";
+  }
+  const mode = modeSel.value;
+
+  const details = document.getElementById("wizard-plan-details");
+  const warns = document.getElementById("wizard-plan-warnings");
+  const preview = document.getElementById("wizard-plan-preview");
+
+  if (mode === "dns") {
+    details.innerHTML = [
+      `<li><strong>Удалить тяжёлые статические IP из базы:</strong> ${audit.matched_routes.length} шт. на интерфейсе <code>${audit.interface}</code></li>`,
+      `<li><strong>Сохранить ваши личные IP (нет в базе):</strong> ${audit.unmatched_routes.length} шт. (останутся без изменений)</li>`,
+      `<li><strong>Добавить маршруты DNS (KeeneticOS 5.x):</strong> ${audit.matched_domains.length} доменов (${audit.matched_domain_chunks} групп по ≤300) → <code>${audit.interface}</code></li>`,
+      `<li><strong>Сервисы, переводимые на DNS:</strong> ${audit.matched_services.join(", ") || "—"}</li>`,
+    ].join("");
+    const wList = [];
+    if (audit.has_telegram) {
+      wList.push("Telegram часто работает напрямую по IP без DNS — для него при необходимости можно оставить IP-маршруты во вкладке «База маршрутов».");
+    }
+    warns.innerHTML = wList.map((w) => `<div>⚠ ${w}</div>`).join("");
+    preview.textContent = audit.matched_domains.slice(0, 120).join("\n");
+  } else {
+    details.innerHTML = [
+      `<li><strong>Сжать старые IP-маршруты на <code>${audit.interface}</code>:</strong> ${audit.matched_routes.length} записей</li>`,
+      `<li><strong>Сохранить ваши личные IP:</strong> ${audit.unmatched_routes.length} шт. (не будут удалены)</li>`,
+    ].join("");
+    warns.innerHTML = "";
+    preview.textContent = "Будет выполнено безопасное сжатие без потери адресов.";
+  }
+
+  document.getElementById("wizard-step-2").classList.remove("hidden");
 }
 
 function applyLiveSnapshot(snap) {
@@ -232,6 +287,9 @@ function applyLiveSnapshot(snap) {
 
   if (snap.supports_dns_routing) {
     document.getElementById("cat-mode").value = "dns";
+    document.getElementById("wizard-replace-mode").value = "dns";
+  } else {
+    document.getElementById("wizard-replace-mode").value = "compress";
   }
 
   const diagList = document.getElementById("diagnostics-list");
@@ -256,6 +314,7 @@ function applyLiveSnapshot(snap) {
 function clearLiveSnapshot() {
   state.connected = false;
   state.liveSnapshot = null;
+  state.completedSuggestions.clear();
   const pill = document.getElementById("conn-pill");
   pill.textContent = "Демо-режим";
   pill.className = "pill pill-demo";
@@ -264,7 +323,8 @@ function clearLiveSnapshot() {
   document.getElementById("btn-backup-now").classList.add("hidden");
   document.getElementById("actions-card").classList.add("hidden");
   document.getElementById("audit-card").classList.add("hidden");
-  document.getElementById("audit-result").classList.add("hidden");
+  document.getElementById("wizard-step-1").classList.add("hidden");
+  document.getElementById("wizard-step-2").classList.add("hidden");
   state.lastAudit = null;
   document.getElementById("live-routes-card").classList.add("hidden");
   document.getElementById("diagnostics-list").innerHTML = "";
@@ -372,11 +432,12 @@ async function init() {
   });
 
   document.getElementById("cat-mode").addEventListener("change", updateStats);
+  document.getElementById("wizard-replace-mode").addEventListener("change", renderWizardStep2);
 
   document.getElementById("btn-load-full-catalog").addEventListener("click", async () => {
     if (!invoke) return;
     const statusEl = document.getElementById("catalog-status");
-    statusEl.textContent = "Загружаю OpenCCK + v2fly (~800 КБ)...";
+    statusEl.textContent = "Обновляю базу сервисов...";
     try {
       const snap = await invoke("fetch_full_catalog");
       state.items = snap.services.map((s) => ({ ...s, description: "" }));
@@ -384,9 +445,9 @@ async function init() {
       populateCategoryFilter();
       renderCatalog();
       updateStats();
-      statusEl.textContent = `Загружено ${snap.total_services} сервисов (OpenCCK IP+DNS: ${snap.iplist_count}, v2fly DNS: ${snap.v2fly_count}).`;
+      statusEl.textContent = `База обновлена: ${snap.total_services} сервисов (IP+DNS: ${snap.iplist_count}, только DNS: ${snap.v2fly_count}).`;
     } catch (err) {
-      statusEl.textContent = `Ошибка загрузки базы: ${err}`;
+      statusEl.textContent = `Ошибка обновления базы: ${err}`;
     }
   });
 
@@ -420,51 +481,64 @@ async function init() {
     if (!invoke) return;
     const iface = document.getElementById("audit-iface").value || "Wireguard0";
     const statusEl = document.getElementById("audit-status");
-    statusEl.textContent = "Сверяю маршруты с базой OpenCCK...";
+    statusEl.textContent = "Проверяю маршруты роутера по встроенной базе...";
     try {
       const rep = await invoke("audit_router_routes", { iface });
-      renderAuditReport(rep);
+      renderAuditStep1(rep);
       statusEl.textContent = `Проверено ${rep.total_routes} маршрутов на ${rep.interface}.`;
     } catch (err) {
-      statusEl.textContent = `Ошибка аудита: ${err}`;
+      statusEl.textContent = `Ошибка проверки: ${err}`;
     }
   });
 
-  document.getElementById("btn-audit-remove-known").addEventListener("click", async () => {
+  document.getElementById("btn-wizard-next").addEventListener("click", renderWizardStep2);
+  document.getElementById("btn-wizard-back").addEventListener("click", () => {
+    document.getElementById("wizard-step-2").classList.add("hidden");
+  });
+
+  document.getElementById("btn-wizard-execute").addEventListener("click", async () => {
     if (!invoke || !state.lastAudit) return;
+    const audit = state.lastAudit;
+    const mode = document.getElementById("wizard-replace-mode").value;
     const statusEl = document.getElementById("audit-status");
-    statusEl.textContent = "Делаю автобэкап и удаляю только маршруты из базы (свои IP не трогаю)...";
+    statusEl.textContent = "Создаю автобэкап, сохраняю ваши личные IP и выполняю замену...";
     try {
-      const rep = await invoke("apply_audit_action", {
-        iface: state.lastAudit.interface,
-        removeCidrs: state.lastAudit.matched_routes,
-        addCidrs: [],
+      const rep = await invoke("execute_optimization_plan", {
+        iface: audit.interface,
+        removeCidrs: mode === "dns" ? audit.matched_routes : audit.matched_routes,
+        replaceMode: mode,
+        dnsDomains: audit.matched_domains,
+        compressedCidrs: [],
       });
-      statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
+      // Mark related recommendations done & hide completed wizard steps
+      state.completedSuggestions.add(`dns-mode-${audit.interface}`);
+      state.completedSuggestions.add(`compress-${audit.interface}`);
+      document.getElementById("wizard-step-1").classList.add("hidden");
+      document.getElementById("wizard-step-2").classList.add("hidden");
+      state.lastAudit = null;
+      statusEl.textContent = `Готово: ${rep.summary} (бэкап: ${rep.backup_id || "ок"}). Ваши личные IP сохранены.`;
       await refreshLiveRouter();
       await reloadBackups();
-      const updated = await invoke("audit_router_routes", { iface: state.lastAudit.interface });
-      renderAuditReport(updated);
     } catch (err) {
-      statusEl.textContent = `Ошибка: ${err}`;
+      statusEl.textContent = `Ошибка выполнения: ${err}`;
     }
   });
 
   document.getElementById("btn-audit-compress-custom").addEventListener("click", async () => {
     if (!invoke || !state.lastAudit) return;
     const statusEl = document.getElementById("audit-status");
-    statusEl.textContent = "Делаю автобэкап и сжимаю только неизвестные IP...";
+    statusEl.textContent = "Делаю автобэкап и сжимаю только личные IP...";
     try {
       const rep = await invoke("apply_audit_action", {
         iface: state.lastAudit.interface,
         removeCidrs: state.lastAudit.unmatched_routes,
         addCidrs: state.lastAudit.unmatched_compressed,
       });
+      document.getElementById("wizard-step-1").classList.add("hidden");
+      document.getElementById("wizard-step-2").classList.add("hidden");
       statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
       await refreshLiveRouter();
       await reloadBackups();
-      const updated = await invoke("audit_router_routes", { iface: state.lastAudit.interface });
-      renderAuditReport(updated);
     } catch (err) {
       statusEl.textContent = `Ошибка: ${err}`;
     }
@@ -484,6 +558,7 @@ async function init() {
         iface,
         cleanKnownFirst,
       });
+      document.getElementById("preview-card").classList.add("hidden");
       statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
       await refreshLiveRouter();
       await reloadBackups();
@@ -524,6 +599,7 @@ async function init() {
     statusEl.textContent = "Создаю автобэкап и устанавливаю AmneziaWG...";
     try {
       const rep = await invoke("apply_amnezia_to_router", { iface, rawConf });
+      document.getElementById("awg-plan-card").classList.add("hidden");
       statusEl.textContent = `${rep.summary} (бэкап: ${rep.backup_id || "ок"})`;
       await refreshLiveRouter();
       await reloadBackups();

@@ -53,7 +53,7 @@ pub struct OpenCckResult {
     pub source_url: String,
 }
 
-/// Returns the built-in offline catalog aligned with all 20 categories on iplist.opencck.org.
+/// Returns the built-in offline catalog of 20 service categories.
 pub fn builtin_catalog() -> Vec<RouteGroup> {
     vec![
         group("discord", "Discord", "Общение",
@@ -161,11 +161,11 @@ fn group(
     }
 }
 
-/// Fetches the unified live catalog from Revelix (`iplist` + `v2fly/domain-list-community`).
+/// Fetches the full remote service catalog (`IP+DNS` and `DNS-only` groups).
 pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(25))
-        .user_agent("rtctl/0.4")
+        .user_agent("rtctl/0.6")
         .build()
         .map_err(|e| RtError::Connection(format!("http client error: {e}")))?;
 
@@ -173,11 +173,11 @@ pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
         .get("https://revelix.org/api/routes/data")
         .send()
         .await
-        .map_err(|e| RtError::Connection(format!("Revelix API request failed: {e}")))?;
+        .map_err(|e| RtError::Connection(format!("Не удалось загрузить базу маршрутов: {e}")))?;
 
     if !rev_resp.status().is_success() {
         return Err(RtError::Connection(format!(
-            "Revelix API returned HTTP {}",
+            "Сервер базы маршрутов вернул HTTP {}",
             rev_resp.status()
         )));
     }
@@ -185,7 +185,7 @@ pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
     let rev_json: Value = rev_resp
         .json()
         .await
-        .map_err(|e| RtError::Config(format!("invalid Revelix JSON: {e}")))?;
+        .map_err(|e| RtError::Config(format!("Ошибка разбора базы маршрутов: {e}")))?;
 
     let mut by_id: BTreeMap<String, ServiceItem> = BTreeMap::new();
     let mut iplist_count = 0usize;
@@ -230,7 +230,7 @@ pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
                     id: id.to_string(),
                     name: id.to_string(),
                     group: grp,
-                    source: "iplist".into(),
+                    source: "ip_dns".into(),
                     has_ip: !cidrs.is_empty(),
                     has_domains: !domains.is_empty(),
                     cidrs,
@@ -240,7 +240,7 @@ pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
         }
     }
 
-    // Supplement with v2fly domain-only catalog
+    // Supplement with domain-only services
     let mut v2fly_count = 0usize;
     if let Ok(v2_resp) = client.get("https://revelix.org/routes/v2fly.json").send().await {
         if v2_resp.status().is_success() {
@@ -275,7 +275,7 @@ pub async fn fetch_unified_catalog() -> Result<CatalogSnapshot, RtError> {
                                 id: id.to_string(),
                                 name,
                                 group: grp,
-                                source: "v2fly".into(),
+                                source: "dns_only".into(),
                                 has_ip: false,
                                 has_domains: true,
                                 cidrs: Vec::new(),
@@ -327,11 +327,11 @@ pub async fn fetch_opencck(groups: &[String], mode: OpenCckMode) -> Result<OpenC
         .get(&source_url)
         .send()
         .await
-        .map_err(|e| RtError::Connection(format!("OpenCCK request failed: {e}")))?;
+        .map_err(|e| RtError::Connection(format!("Ошибка загрузки базы: {e}")))?;
 
     if !resp.status().is_success() {
         return Err(RtError::Connection(format!(
-            "OpenCCK returned HTTP {}",
+            "Сервер базы вернул HTTP {}",
             resp.status()
         )));
     }
@@ -341,7 +341,7 @@ pub async fn fetch_opencck(groups: &[String], mode: OpenCckMode) -> Result<OpenC
             let text = resp
                 .text()
                 .await
-                .map_err(|e| RtError::Connection(format!("OpenCCK read failed: {e}")))?;
+                .map_err(|e| RtError::Connection(format!("Ошибка чтения базы: {e}")))?;
             text.lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -351,7 +351,7 @@ pub async fn fetch_opencck(groups: &[String], mode: OpenCckMode) -> Result<OpenC
             let val = resp
                 .json::<Value>()
                 .await
-                .map_err(|e| RtError::Config(format!("OpenCCK invalid JSON: {e}")))?;
+                .map_err(|e| RtError::Config(format!("Некорректный формат базы: {e}")))?;
             extract_strings_from_json(&val)
         }
     };
@@ -396,7 +396,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_covers_all_20_opencck_groups() {
+    fn catalog_covers_all_20_groups() {
         let items = builtin_catalog();
         assert_eq!(items.len(), 20);
     }
