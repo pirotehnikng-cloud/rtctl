@@ -8,7 +8,7 @@ use rtctl_core::{BackupSnapshot, ChangePlan, DeviceInfo, RouterTier};
 use rtctl_db::{CatalogSnapshot, RouteGroup, ServiceItem};
 use rtctl_keenetic::{
     rci::{ApplyReport, RciClient, RouterSnapshot},
-    KnownServiceCidrs, RouteAuditReport,
+    CoreServicePack, KnownServiceCidrs, OptimizerReport, OptimizerStrategy, RouteAuditReport,
 };
 use serde::Serialize;
 use tauri::{async_runtime::Mutex, Manager, State};
@@ -314,6 +314,121 @@ async fn audit_router_routes(
         .map_err(|e| e.to_string())?;
     let db = collect_db_cidrs(&state).await;
     Ok(rtctl_keenetic::audit_routes_against_db(&iface, &router_cidrs, &db))
+}
+
+#[derive(Serialize)]
+struct OptimizerApplyOutcome {
+    summary: String,
+    backup_id: Option<String>,
+    before_cpu: Option<u64>,
+    after_cpu: Option<u64>,
+    before_ram: Option<u64>,
+    after_ram: Option<u64>,
+    before_routes: usize,
+    after_routes: usize,
+    snapshot: RouterSnapshot,
+}
+
+#[tauri::command]
+fn get_core_service_packs() -> Vec<CoreServicePack> {
+    rtctl_keenetic::core_service_packs()
+}
+
+#[tauri::command]
+async fn analyze_optimizer(
+    iface: String,
+    selected_services: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<OptimizerReport, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+    let snap = client.fetch_snapshot().await.map_err(|e| e.to_string())?;
+    let router_cidrs = client
+        .fetch_interface_static_cidrs(&iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db = collect_db_cidrs(&state).await;
+    Ok(rtctl_keenetic::build_optimizer_report(
+        &snap.device,
+        snap.supports_dns_routing,
+        &iface,
+        &router_cidrs,
+        &db,
+        &selected_services,
+    ))
+}
+
+#[tauri::command]
+async fn apply_optimizer_strategy(
+    iface: String,
+    strategy: OptimizerStrategy,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OptimizerApplyOutcome, String> {
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Сначала подключитесь к роутеру".to_string())?;
+
+    let before_snap = client.fetch_snapshot().await.map_err(|e| e.to_string())?;
+    let dns_budget = before_snap.device.tier.recommended_dns_budget();
+    if !strategy.add_dns_domains.is_empty() && strategy.add_dns_domains.len() > dns_budget {
+        return Err(format!(
+            "Слишком много доменов ({} при лимите {} для {}). Отметьте меньше сервисов.",
+            strategy.add_dns_domains.len(),
+            dns_budget,
+            before_snap.device.model
+        ));
+    }
+
+    let backup_id = auto_backup(&app, &state, &client).await;
+
+    if strategy.clear_rtctl_dns {
+        client
+            .cleanup_rtctl_dns_groups("rtctl")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    if !strategy.add_dns_domains.is_empty() {
+        client
+            .apply_dns_routes("rtctl", &iface, &strategy.add_dns_domains)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(policy) = &strategy.policy_name {
+        client
+            .apply_access_policy(policy, &iface)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let route_rep = client
+        .replace_interface_cidrs(&iface, &strategy.remove_cidrs, &strategy.add_cidrs)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let after_snap = client.fetch_snapshot().await.map_err(|e| e.to_string())?;
+    *state.last_model.lock().await = Some(after_snap.device.model.clone());
+
+    Ok(OptimizerApplyOutcome {
+        summary: format!("{} · {}", strategy.title, route_rep.summary),
+        backup_id,
+        before_cpu: before_snap.cpu_load_pct,
+        after_cpu: after_snap.cpu_load_pct,
+        before_ram: before_snap.memory_used_pct,
+        after_ram: after_snap.memory_used_pct,
+        before_routes: before_snap.static_route_count,
+        after_routes: after_snap.static_route_count,
+        snapshot: after_snap,
+    })
 }
 
 #[tauri::command]
@@ -747,6 +862,9 @@ fn main() {
             inspect_model,
             plan_amnezia_config,
             optimize_routes,
+            get_core_service_packs,
+            analyze_optimizer,
+            apply_optimizer_strategy,
             preview_selection,
             audit_router_routes,
             cleanup_dns_rules,

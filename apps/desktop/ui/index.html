@@ -13,7 +13,7 @@
         <div class="logo-badge">rt</div>
         <div>
           <div class="brand-name">rtctl</div>
-          <div class="brand-sub">v0.6.1 · Keenetic</div>
+          <div class="brand-sub">v0.7.0 · Keenetic</div>
         </div>
       </div>
 
@@ -86,64 +86,36 @@
         <div id="audit-card" class="card mt-16 hidden">
           <div class="row-gap" style="justify-content:space-between;">
             <div>
-              <div class="card-title" style="margin-bottom:4px;">Мастер оптимизации маршрутов</div>
-              <div class="muted small">Шаг 1: Проверить ваши маршруты → Шаг 2: Посмотреть план замены → Шаг 3: Безопасно применить</div>
+              <div class="card-title" style="margin-bottom:4px;">Умный оптимизатор маршрутизации</div>
+              <div class="muted small">Проанализирует ваш список IP, сохранит личные IP и предложит 4 готовые стратегии с прогнозом нагрузки</div>
             </div>
             <div class="row-gap">
               <select id="audit-iface" style="width:auto;"></select>
-              <button id="btn-run-audit" class="btn btn-primary">Проверить маршруты</button>
+              <button id="btn-run-audit" class="btn btn-primary">Подобрать варианты</button>
             </div>
           </div>
+
+          <div class="mt-12">
+            <div class="field-label">Какие сервисы вам нужны через VPN (для гибридных и DNS-вариантов):</div>
+            <div id="opt-packs" class="row-gap"></div>
+          </div>
+
           <div id="audit-status" class="muted small mt-12"></div>
+          <div id="opt-outcome-banner" class="card mt-12 hidden" style="background: rgba(52, 211, 153, 0.08); border-color: rgba(52, 211, 153, 0.4);"></div>
 
-          <!-- Шаг 1: Результаты проверки и список личных IP -->
-          <div id="wizard-step-1" class="hidden mt-12">
-            <div class="grid-3">
-              <div class="card">
-                <div class="card-label">Нагружающие IP из базы</div>
-                <div id="audit-matched-count" class="stat-value warn">0</div>
-                <div id="audit-matched-services" class="muted small"></div>
+          <div id="opt-results" class="hidden mt-16">
+            <div class="card" style="background: var(--surface-2);">
+              <div class="row-gap" style="justify-content:space-between;">
+                <div>
+                  <strong id="opt-custom-title">Ваши личные IP (нет в базе): 0</strong>
+                  <div class="muted small">Эти адреса сохранятся на роутере во всех вариантах оптимизации</div>
+                </div>
+                <button id="btn-toggle-custom" class="btn">Показать / скрыть список</button>
               </div>
-              <div class="card">
-                <div class="card-label">Ваши личные IP (нет в базе)</div>
-                <div id="audit-custom-count" class="stat-value ok">0</div>
-                <div class="muted small">Останутся на роутере нетронутыми</div>
-              </div>
-              <div class="card">
-                <div class="card-label">Альтернатива для DNS</div>
-                <div id="audit-dns-count" class="stat-value">0</div>
-                <div id="audit-dns-chunks" class="muted small">Доменов вместо тяжёлых IP</div>
-              </div>
+              <pre id="audit-custom-preview" class="code-box hidden"></pre>
             </div>
 
-            <div class="field-label mt-12">Список ваших личных IP, которых нет в базе (они НЕ будут удалены):</div>
-            <pre id="audit-custom-preview" class="code-box"></pre>
-            <div id="audit-warnings" class="warnings mt-12"></div>
-
-            <div class="row-gap mt-12">
-              <button id="btn-wizard-next" class="btn btn-primary">Продолжить → Показать план замены</button>
-              <button id="btn-audit-compress-custom" class="btn">Сжать только личные IP</button>
-            </div>
-          </div>
-
-          <!-- Шаг 2: Прозрачный план замены перед выполнением -->
-          <div id="wizard-step-2" class="hidden mt-16 card" style="background: var(--surface-2);">
-            <div class="card-title">Шаг 2. План замены (проверьте перед применением)</div>
-            <div class="mt-12">
-              <label class="field-label" for="wizard-replace-mode">Способ замены нагрузки</label>
-              <select id="wizard-replace-mode">
-                <option value="dns">Перевести на маршруты DNS (KeeneticOS 5.x) — минимальная нагрузка</option>
-                <option value="compress">Сжать тяжёлые IP-маршруты (без DNS)</option>
-              </select>
-            </div>
-            <ul id="wizard-plan-details" class="diag-list mt-12"></ul>
-            <div id="wizard-plan-warnings" class="warnings mt-12"></div>
-            <div class="field-label mt-12">Сервисы / домены, которые будут применены:</div>
-            <pre id="wizard-plan-preview" class="code-box"></pre>
-            <div class="row-gap mt-12">
-              <button id="btn-wizard-execute" class="btn btn-primary">Выполнить замену (с автобэкапом)</button>
-              <button id="btn-wizard-back" class="btn">Назад</button>
-            </div>
+            <div id="opt-strategies-grid" class="grid-2 mt-16"></div>
           </div>
         </div>
 

@@ -420,50 +420,63 @@ impl RciClient {
     }
 
     /// Selectively removes `remove_cidrs` on `iface` and optionally adds `add_cidrs`,
-    /// keeping all other routes on `iface` untouched.
+    /// keeping all other routes on `iface` untouched and skipping no-op re-adds.
     pub async fn replace_interface_cidrs(
         &self,
         iface: &str,
         remove_cidrs: &[String],
         add_cidrs: &[String],
     ) -> Result<ApplyReport, RtError> {
+        let add_set: std::collections::HashSet<&str> =
+            add_cidrs.iter().map(|s| s.as_str()).collect();
         let remove_set: std::collections::HashSet<&str> =
             remove_cidrs.iter().map(|s| s.as_str()).collect();
-        let to_remove: Vec<StaticRouteRecord> = self
-            .fetch_all_static_routes()
-            .await?
+
+        let existing = self.fetch_all_static_routes().await?;
+        let existing_set: std::collections::HashSet<String> = existing
+            .iter()
+            .filter(|r| r.interface.eq_ignore_ascii_case(iface))
+            .filter_map(|r| r.cidr.clone())
+            .collect();
+
+        let to_remove: Vec<StaticRouteRecord> = existing
             .into_iter()
             .filter(|r| {
                 r.interface.eq_ignore_ascii_case(iface)
-                    && r.cidr.as_deref().is_some_and(|c| remove_set.contains(c))
+                    && r.cidr
+                        .as_deref()
+                        .is_some_and(|c| remove_set.contains(c) && !add_set.contains(c))
             })
             .collect();
 
         let removed_count = to_remove.len();
-        let mut ops = Vec::with_capacity(removed_count + add_cidrs.len() + 1);
+        let mut ops = Vec::new();
         for rec in &to_remove {
             ops.push(build_route_remove_op(rec));
         }
         let mut added_count = 0usize;
         for cidr in add_cidrs {
-            if let Some(op) = build_cidr_add_op(cidr, iface) {
-                ops.push(op);
-                added_count += 1;
+            if !existing_set.contains(cidr) {
+                if let Some(op) = build_cidr_add_op(cidr, iface) {
+                    ops.push(op);
+                    added_count += 1;
+                }
             }
         }
         if ops.is_empty() {
             return Ok(ApplyReport {
-                summary: format!("На {iface} нечего менять"),
+                summary: format!("На {iface} маршруты уже в актуальном состоянии"),
                 applied_items: 0,
                 backup_id: None,
             });
         }
-        ops.push(json!({"system": {"configuration": {"save": {}}}}));
-        self.post_rci_batched(&ops).await?;
+        self.post_rci_batched_strict(&ops).await?;
+        self.post_rci_batched_strict(&[json!({"parse": "system configuration save"})])
+            .await?;
 
         Ok(ApplyReport {
             summary: format!(
-                "{iface}: удалено {removed_count}, добавлено {added_count} (остальные маршруты сохранены)"
+                "{iface}: удалено {removed_count}, добавлено {added_count}"
             ),
             applied_items: removed_count + added_count,
             backup_id: None,
@@ -524,6 +537,27 @@ impl RciClient {
         Ok(ApplyReport {
             summary: format!("Добавлено {applied} безопасных сжатых IPv4-маршрутов на {iface}"),
             applied_items: applied,
+            backup_id: None,
+        })
+    }
+
+    /// Creates or updates a Keenetic Connection Policy (`ip policy <name> permit global <iface>`).
+    pub async fn apply_access_policy(
+        &self,
+        policy_name: &str,
+        iface: &str,
+    ) -> Result<ApplyReport, RtError> {
+        let cmds = vec![
+            json!({"parse": format!("ip policy {policy_name}")}),
+            json!({"parse": format!("permit global {iface}")}),
+            json!({"parse": "exit"}),
+            json!({"parse": "system configuration save"}),
+        ];
+        self.post_rci_batched_strict(&cmds).await?;
+
+        Ok(ApplyReport {
+            summary: format!("Создана политика доступа «{policy_name}» → {iface}"),
+            applied_items: 1,
             backup_id: None,
         })
     }
