@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn lossy_summarizer_reduces_count_to_budget() {
         let mut many = Vec::new();
-        for third in 0..64u32 {
+        for third in (0..128u32).step_by(2) {
             many.push(format!("45.10.{third}.0/24"));
         }
         let (out, pref) = lossy_summarize_ipv4_cidrs(&many, 10);
